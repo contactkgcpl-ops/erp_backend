@@ -10,6 +10,7 @@ export interface AuthenticatedUser {
   lastName: string;
   companyId: string;
   branchId?: string | null;
+  sessionId?: string | null;
   roles: string[];
   permissions: string[]; // e.g. ["CRM:CREATE", "SALES:VIEW", "*"]
 }
@@ -36,7 +37,7 @@ export async function authenticateToken(
       });
     }
 
-    const decoded = jwt.verify(token, env.JWT_SECRET) as { userId: string };
+    const decoded = jwt.verify(token, env.JWT_SECRET) as { userId: string; sessionId?: string };
 
     const user = await prisma.user.findUnique({
       where: { id: decoded.userId },
@@ -84,6 +85,7 @@ export async function authenticateToken(
       lastName: user.lastName,
       companyId: user.companyId,
       branchId: user.branchId,
+      sessionId: decoded.sessionId || null,
       roles,
       permissions: Array.from(permissionsSet)
     };

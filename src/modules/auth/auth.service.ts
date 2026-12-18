@@ -2,6 +2,13 @@ import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import { prisma } from '../../config/db';
 import { env } from '../../config/env';
+import { AuthenticatedUser } from '../../middleware/auth.middleware';
+import { SessionService } from '../sessions/session.service';
+import {
+  buildUserHierarchyTree,
+  getDescendantUserIds,
+  validateParentUserAssignment
+} from '../../services/hierarchy.service';
 
 export class AuthService {
   static validatePasswordStrength(password: string) {
@@ -312,20 +319,27 @@ export class AuthService {
       }
     }
 
-    const payload = { userId: user.id, companyId: user.companyId };
+    const session = await SessionService.startSession({
+      companyId: user.companyId,
+      userId: user.id,
+      ipAddress: meta?.ipAddress,
+      userAgent: meta?.userAgent
+    });
+
+    const payload = { userId: user.id, companyId: user.companyId, sessionId: session.id };
 
     const accessToken = jwt.sign(payload, env.JWT_SECRET, {
       expiresIn: env.JWT_EXPIRES_IN as any
     });
 
-    const refreshToken = jwt.sign(payload, env.JWT_REFRESH_SECRET, {
+    const refreshToken = jwt.sign({ userId: user.id, companyId: user.companyId }, env.JWT_REFRESH_SECRET, {
       expiresIn: env.JWT_REFRESH_EXPIRES_IN as any
     });
 
     await prisma.user.update({
       where: { id: user.id },
       data: {
-        lastLoginAt: new Date(),
+        lastLoginAt: session.loginAt,
         refreshToken
       }
     });
@@ -333,6 +347,8 @@ export class AuthService {
     return {
       accessToken,
       refreshToken,
+      sessionId: session.id,
+      loginAt: session.loginAt,
       user: {
         id: user.id,
         email: user.email,
@@ -340,6 +356,7 @@ export class AuthService {
         lastName: user.lastName,
         phone: user.phone,
         avatarUrl: user.avatarUrl,
+        parentUserId: user.parentUserId,
         company: {
           id: user.company.id,
           name: user.company.name,
@@ -378,7 +395,8 @@ export class AuthService {
     }
   }
 
-  static async logout(userId: string) {
+  static async logout(userId: string, sessionId?: string | null) {
+    await SessionService.endSession(userId, sessionId, 'MANUAL');
     await prisma.user.update({
       where: { id: userId },
       data: { refreshToken: null }
@@ -392,6 +410,12 @@ export class AuthService {
       include: {
         company: true,
         branch: true,
+        parentUser: {
+          select: { id: true, firstName: true, lastName: true, email: true }
+        },
+        _count: {
+          select: { subUsers: true }
+        },
         userRoles: {
           include: {
             role: {
@@ -441,6 +465,9 @@ export class AuthService {
         state: user.company.state
       },
       branch: user.branch ? { id: user.branch.id, name: user.branch.name } : null,
+      parentUserId: user.parentUserId,
+      parentUser: user.parentUser,
+      subUsersCount: user._count.subUsers,
       roles,
       permissions: Array.from(permissions)
     };
@@ -468,11 +495,35 @@ export class AuthService {
     return true;
   }
 
+  private static async ensureRoleAssignmentAllowed(
+    companyId: string,
+    roleIds: string[] | undefined,
+    actorRoles: string[]
+  ) {
+    if (actorRoles.includes('SUPER_ADMIN') || !roleIds || roleIds.length === 0) {
+      return;
+    }
+    const assignedRoles = await prisma.role.findMany({
+      where: { id: { in: roleIds }, companyId }
+    });
+    if (assignedRoles.some((r) => r.code === 'SUPER_ADMIN')) {
+      const err: any = new Error('Security Violation: Only Super Admin can assign the Super Administrator role.');
+      err.statusCode = 403;
+      throw err;
+    }
+  }
+
   static async getUsers(companyId: string) {
     const users = await prisma.user.findMany({
       where: { companyId },
       include: {
         branch: true,
+        parentUser: {
+          select: { id: true, firstName: true, lastName: true, email: true }
+        },
+        _count: {
+          select: { subUsers: true }
+        },
         userRoles: {
           include: { role: true }
         }
@@ -490,6 +541,9 @@ export class AuthService {
       lastLoginAt: u.lastLoginAt,
       branchId: u.branchId,
       branch: u.branch ? u.branch.name : 'All Branches / Head Office',
+      parentUserId: u.parentUserId,
+      parentUser: u.parentUser,
+      subUsersCount: u._count.subUsers,
       roleIds: u.userRoles.map(ur => ur.roleId),
       roles: u.userRoles.map(ur => ur.role.name),
       roleDetails: u.userRoles.map(ur => ({ id: ur.role.id, name: ur.role.name, code: ur.role.code }))
@@ -503,6 +557,7 @@ export class AuthService {
     lastName: string;
     phone?: string;
     branchId?: string;
+    parentUserId?: string | null;
     roleIds: string[];
   }, actorRoles: string[] = []) {
     this.validatePasswordStrength(data.password);
@@ -514,17 +569,8 @@ export class AuthService {
       throw new Error('A user with this email address already exists.');
     }
 
-    // Privilege escalation guard: only SUPER_ADMIN can assign SUPER_ADMIN role
-    if (!actorRoles.includes('SUPER_ADMIN') && data.roleIds?.length > 0) {
-      const assignedRoles = await prisma.role.findMany({
-        where: { id: { in: data.roleIds }, companyId }
-      });
-      if (assignedRoles.some((r) => r.code === 'SUPER_ADMIN')) {
-        const err: any = new Error('Security Violation: Only Super Admin can assign the Super Administrator role.');
-        err.statusCode = 403;
-        throw err;
-      }
-    }
+    await this.ensureRoleAssignmentAllowed(companyId, data.roleIds, actorRoles);
+    const validatedParentId = await validateParentUserAssignment(companyId, null, data.parentUserId);
 
     const passwordHash = await bcrypt.hash(data.password, 12);
 
@@ -537,6 +583,7 @@ export class AuthService {
         lastName: data.lastName.trim(),
         phone: data.phone || null,
         branchId: data.branchId || null,
+        parentUserId: validatedParentId,
         userRoles: {
           create: (data.roleIds || []).map(roleId => ({
             roleId
@@ -545,6 +592,9 @@ export class AuthService {
       },
       include: {
         branch: true,
+        parentUser: {
+          select: { id: true, firstName: true, lastName: true, email: true }
+        },
         userRoles: { include: { role: true } }
       }
     });
@@ -559,6 +609,7 @@ export class AuthService {
     email?: string;
     phone?: string;
     branchId?: string | null;
+    parentUserId?: string | null;
     roleIds?: string[];
   }, actorRoles: string[] = []) {
     const user = await prisma.user.findFirst({
@@ -574,16 +625,14 @@ export class AuthService {
       throw err;
     }
 
-    if (Array.isArray(data.roleIds) && !actorRoles.includes('SUPER_ADMIN')) {
-      const assignedRoles = await prisma.role.findMany({
-        where: { id: { in: data.roleIds }, companyId }
-      });
-      if (assignedRoles.some((r) => r.code === 'SUPER_ADMIN')) {
-        const err: any = new Error('Security Violation: Only Super Admin can grant Super Administrator privileges.');
-        err.statusCode = 403;
-        throw err;
-      }
+    if (Array.isArray(data.roleIds)) {
+      await this.ensureRoleAssignmentAllowed(companyId, data.roleIds, actorRoles);
     }
+
+    const validatedParentId =
+      data.parentUserId !== undefined
+        ? await validateParentUserAssignment(companyId, userId, data.parentUserId)
+        : user.parentUserId;
 
     if (data.email && data.email.toLowerCase() !== user.email.toLowerCase()) {
       const emailExists = await prisma.user.findUnique({
@@ -599,7 +648,13 @@ export class AuthService {
         lastName: data.lastName ?? user.lastName,
         email: data.email ? data.email.toLowerCase().trim() : user.email,
         phone: data.phone !== undefined ? data.phone : user.phone,
-        branchId: data.branchId !== undefined ? (data.branchId || null) : user.branchId
+        branchId: data.branchId !== undefined ? (data.branchId || null) : user.branchId,
+        parentUserId: validatedParentId
+      },
+      include: {
+        parentUser: {
+          select: { id: true, firstName: true, lastName: true, email: true }
+        }
       }
     });
 
@@ -617,6 +672,118 @@ export class AuthService {
 
     const { passwordHash: _ph, refreshToken: _rt, ...safeUpdated } = updated;
     return safeUpdated;
+  }
+
+  static async assignUserRoles(
+    companyId: string,
+    userId: string,
+    roleIds: string[],
+    actorRoles: string[] = []
+  ) {
+    if (!Array.isArray(roleIds)) {
+      const err: any = new Error('roleIds array is required.');
+      err.statusCode = 400;
+      throw err;
+    }
+
+    const user = await prisma.user.findFirst({
+      where: { id: userId, companyId },
+      include: { userRoles: { include: { role: true } } }
+    });
+    if (!user) throw new Error('User not found in this company.');
+
+    const targetIsSuperAdmin = user.userRoles.some((ur) => ur.role.code === 'SUPER_ADMIN');
+    if (targetIsSuperAdmin && !actorRoles.includes('SUPER_ADMIN')) {
+      const err: any = new Error('Security Violation: Only Super Admin can modify roles of a Super Administrator.');
+      err.statusCode = 403;
+      throw err;
+    }
+
+    await this.ensureRoleAssignmentAllowed(companyId, roleIds, actorRoles);
+
+    await prisma.userRole.deleteMany({ where: { userId } });
+    if (roleIds.length > 0) {
+      await prisma.userRole.createMany({
+        data: roleIds.map((roleId) => ({ userId, roleId }))
+      });
+    }
+
+    const refreshed = await prisma.user.findUnique({
+      where: { id: userId },
+      include: { userRoles: { include: { role: true } } }
+    });
+
+    return {
+      userId,
+      roles: refreshed?.userRoles.map((ur) => ({ id: ur.role.id, name: ur.role.name, code: ur.role.code })) || []
+    };
+  }
+
+  static async assignParentUser(companyId: string, userId: string, parentUserId: string | null) {
+    const user = await prisma.user.findFirst({ where: { id: userId, companyId } });
+    if (!user) throw new Error('User not found in this company.');
+
+    const validatedParentId = await validateParentUserAssignment(companyId, userId, parentUserId);
+
+    const updated = await prisma.user.update({
+      where: { id: userId },
+      data: { parentUserId: validatedParentId },
+      select: {
+        id: true,
+        firstName: true,
+        lastName: true,
+        email: true,
+        parentUserId: true,
+        parentUser: {
+          select: { id: true, firstName: true, lastName: true, email: true }
+        }
+      }
+    });
+
+    return updated;
+  }
+
+  static async getSubUsers(actor: AuthenticatedUser, requestedParentId?: string) {
+    const isSuperAdmin = actor.roles.includes('SUPER_ADMIN');
+    const targetParentId = isSuperAdmin && requestedParentId ? requestedParentId : actor.id;
+
+    const subUserIds = await getDescendantUserIds(actor.companyId, targetParentId);
+    if (subUserIds.length === 0) return [];
+
+    const users = await prisma.user.findMany({
+      where: {
+        companyId: actor.companyId,
+        id: { in: subUserIds }
+      },
+      select: {
+        id: true,
+        email: true,
+        firstName: true,
+        lastName: true,
+        phone: true,
+        isActive: true,
+        lastLoginAt: true,
+        parentUserId: true,
+        parentUser: {
+          select: { id: true, firstName: true, lastName: true, email: true }
+        },
+        userRoles: {
+          include: { role: { select: { id: true, name: true, code: true } } }
+        }
+      },
+      orderBy: [{ firstName: 'asc' }, { lastName: 'asc' }]
+    });
+
+    return users.map((u) => ({
+      ...u,
+      fullName: `${u.firstName} ${u.lastName}`.trim(),
+      roles: u.userRoles.map((ur) => ur.role)
+    }));
+  }
+
+  static async getUserHierarchy(actor: AuthenticatedUser) {
+    const isSuperAdmin = actor.roles.includes('SUPER_ADMIN');
+    return buildUserHierarchyTree(actor.companyId, isSuperAdmin ? undefined : actor.id);
   }
 
   static async toggleUserStatus(companyId: string, targetUserId: string, currentUserId: string, actorRoles: string[] = []) {
@@ -786,36 +953,34 @@ export class AuthService {
     return role;
   }
 
-  static async updateRolePermissions(companyId: string, roleId: string, data: {
+  static async updateRole(companyId: string, roleId: string, data: {
     name?: string;
     description?: string;
-    permissionIds: string[];
+    permissionIds?: string[];
   }) {
-    const role = await prisma.role.findFirst({
-      where: { id: roleId, companyId }
-    });
+    const role = await prisma.role.findFirst({ where: { id: roleId, companyId } });
     if (!role) throw new Error('Role not found.');
 
-    // Update details if not system
-    if (!role.isSystem && data.name) {
+    if (!role.isSystem) {
       await prisma.role.update({
         where: { id: roleId },
         data: {
-          name: data.name.trim(),
+          name: data.name ? data.name.trim() : role.name,
           description: data.description !== undefined ? data.description : role.description
         }
       });
     }
 
-    // Replace permissions
-    await prisma.rolePermission.deleteMany({ where: { roleId } });
-    if (data.permissionIds && data.permissionIds.length > 0) {
-      await prisma.rolePermission.createMany({
-        data: data.permissionIds.map(pId => ({
-          roleId,
-          permissionId: pId
-        }))
-      });
+    if (Array.isArray(data.permissionIds)) {
+      await prisma.rolePermission.deleteMany({ where: { roleId } });
+      if (data.permissionIds.length > 0) {
+        await prisma.rolePermission.createMany({
+          data: data.permissionIds.map((pId) => ({
+            roleId,
+            permissionId: pId
+          }))
+        });
+      }
     }
 
     return prisma.role.findUnique({
@@ -824,6 +989,14 @@ export class AuthService {
         rolePermissions: { include: { permission: true } }
       }
     });
+  }
+
+  static async updateRolePermissions(companyId: string, roleId: string, data: {
+    name?: string;
+    description?: string;
+    permissionIds: string[];
+  }) {
+    return this.updateRole(companyId, roleId, data);
   }
 
   static async deleteRole(companyId: string, roleId: string) {

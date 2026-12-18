@@ -27,10 +27,14 @@ router.post('/logout', authenticateToken, AuthController.logout);
 router.get('/me', authenticateToken, AuthController.me);
 router.post('/change-password', authenticateToken, AuthController.changePassword);
 
-// User Management
+// User Management & Parent-User Hierarchy
+router.get('/users/sub-users', authenticateToken, AuthController.getSubUsers);
+router.get('/users/hierarchy', authenticateToken, AuthController.getUserHierarchy);
 router.get('/users', authenticateToken, requirePermission('SETTINGS', 'VIEW'), AuthController.getUsers);
 router.post('/users', authenticateToken, requirePermission('SETTINGS', 'CREATE'), AuthController.createUser);
 router.put('/users/:id', authenticateToken, requirePermission('SETTINGS', 'EDIT'), AuthController.updateUser);
+router.patch('/users/:id/roles', authenticateToken, requirePermission('SETTINGS', 'EDIT'), AuthController.assignUserRoles);
+router.patch('/users/:id/parent', authenticateToken, requirePermission('SETTINGS', 'EDIT'), AuthController.assignParentUser);
 router.patch('/users/:id/status', authenticateToken, requirePermission('SETTINGS', 'EDIT'), AuthController.toggleUserStatus);
 router.post('/users/:id/reset-password', authenticateToken, requirePermission('SETTINGS', 'EDIT'), AuthController.resetUserPassword);
 router.delete('/users/:id', authenticateToken, requirePermission('SETTINGS', 'DELETE'), AuthController.deleteUser);
@@ -38,6 +42,7 @@ router.delete('/users/:id', authenticateToken, requirePermission('SETTINGS', 'DE
 // Roles & Permissions Management
 router.get('/roles', authenticateToken, requirePermission('SETTINGS', 'VIEW'), AuthController.getRoles);
 router.post('/roles', authenticateToken, requirePermission('SETTINGS', 'CREATE'), AuthController.createRole);
+router.put('/roles/:id', authenticateToken, requirePermission('SETTINGS', 'EDIT'), AuthController.updateRole);
 router.put('/roles/:id/permissions', authenticateToken, requirePermission('SETTINGS', 'EDIT'), AuthController.updateRolePermissions);
 router.delete('/roles/:id', authenticateToken, requirePermission('SETTINGS', 'DELETE'), AuthController.deleteRole);
 router.get('/permissions', authenticateToken, requirePermission('SETTINGS', 'VIEW'), AuthController.getAllPermissions);

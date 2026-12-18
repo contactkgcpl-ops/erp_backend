@@ -5,6 +5,7 @@ import morgan from 'morgan';
 import rateLimit from 'express-rate-limit';
 import { env } from './config/env';
 import routes from './routes';
+import { createApiDocsRouter, getDiscoveredEndpoints } from './docs/apiDocs';
 import { errorHandler } from './middleware/error.middleware';
 
 export const app = express();
@@ -45,12 +46,44 @@ app.use('/api', limiter);
 app.use(express.json({ limit: '10mb' }));
 app.use(express.urlencoded({ extended: true, limit: '10mb' }));
 
+// Root API Directory Info
+app.get('/', (req, res) => {
+  const origin = `${req.protocol}://${req.get('host')}`;
+  res.json({
+    service: 'Enterprise ERP REST API',
+    status: 'RUNNING',
+    docsUrl: `${origin}/api-docs`,
+    openApiUrl: `${origin}/api-docs/openapi.json`,
+    apiIndexUrl: `${origin}/api/v1`,
+    healthUrl: `${origin}/health`
+  });
+});
+
+// Interactive API Docs (Swagger-style Explorer + OpenAPI JSON)
+app.use('/api-docs', createApiDocsRouter());
+app.get('/docs', (_req, res) => {
+  res.redirect('/api-docs');
+});
+
 // Health Check
 app.get('/health', (req, res) => {
   res.json({
     status: 'HEALTHY',
     service: 'Enterprise ERP REST API',
     timestamp: new Date().toISOString()
+  });
+});
+
+// Versioned API Index
+app.get('/api/v1', (_req, res) => {
+  const endpoints = getDiscoveredEndpoints();
+  res.json({
+    success: true,
+    service: 'Enterprise ERP REST API v1',
+    docsUrl: '/api-docs',
+    openApiUrl: '/api-docs/openapi.json',
+    totalEndpoints: endpoints.length,
+    endpoints
   });
 });
 

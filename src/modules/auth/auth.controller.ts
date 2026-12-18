@@ -94,7 +94,7 @@ export class AuthController {
   static async logout(req: AuthRequest, res: Response, next: NextFunction) {
     try {
       if (req.user) {
-        await AuthService.logout(req.user.id);
+        await AuthService.logout(req.user.id, req.user.sessionId);
         await logActivity({
           companyId: req.user.companyId,
           userId: req.user.id,
@@ -196,6 +196,84 @@ export class AuthController {
         success: true,
         message: 'User profile and role assignments updated successfully',
         data: updatedUser
+      });
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  static async assignUserRoles(req: AuthRequest, res: Response, next: NextFunction) {
+    try {
+      const result = await AuthService.assignUserRoles(
+        req.user!.companyId,
+        req.params.id,
+        req.body.roleIds,
+        req.user!.roles
+      );
+      await logActivity({
+        companyId: req.user!.companyId,
+        userId: req.user!.id,
+        module: 'SETTINGS',
+        action: 'ASSIGN_USER_ROLES',
+        entityId: req.params.id,
+        entityType: 'User'
+      });
+      return res.json({
+        success: true,
+        message: 'Roles assigned successfully',
+        data: result
+      });
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  static async assignParentUser(req: AuthRequest, res: Response, next: NextFunction) {
+    try {
+      const result = await AuthService.assignParentUser(
+        req.user!.companyId,
+        req.params.id,
+        req.body.parentUserId ?? null
+      );
+      await logActivity({
+        companyId: req.user!.companyId,
+        userId: req.user!.id,
+        module: 'SETTINGS',
+        action: 'ASSIGN_PARENT_USER',
+        entityId: req.params.id,
+        entityType: 'User'
+      });
+      return res.json({
+        success: true,
+        message: 'Parent user assigned successfully',
+        data: result
+      });
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  static async getSubUsers(req: AuthRequest, res: Response, next: NextFunction) {
+    try {
+      const subUsers = await AuthService.getSubUsers(
+        req.user!,
+        typeof req.query.parentUserId === 'string' ? req.query.parentUserId : undefined
+      );
+      return res.json({
+        success: true,
+        data: subUsers
+      });
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  static async getUserHierarchy(req: AuthRequest, res: Response, next: NextFunction) {
+    try {
+      const tree = await AuthService.getUserHierarchy(req.user!);
+      return res.json({
+        success: true,
+        data: tree
       });
     } catch (err) {
       next(err);
@@ -306,6 +384,27 @@ export class AuthController {
       return res.status(201).json({
         success: true,
         message: 'Custom role created successfully',
+        data: role
+      });
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  static async updateRole(req: AuthRequest, res: Response, next: NextFunction) {
+    try {
+      const role = await AuthService.updateRole(req.user!.companyId, req.params.id, req.body);
+      await logActivity({
+        companyId: req.user!.companyId,
+        userId: req.user!.id,
+        module: 'SETTINGS',
+        action: 'UPDATE_ROLE',
+        entityId: req.params.id,
+        entityType: 'Role'
+      });
+      return res.json({
+        success: true,
+        message: 'Role updated successfully',
         data: role
       });
     } catch (err) {

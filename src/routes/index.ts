@@ -14,26 +14,36 @@ import commonRoutes from '../modules/common/common.routes';
 import productRoutes from '../modules/products/product.routes';
 import orderRoutes from '../modules/orders/order.routes';
 import expenseRoutes from '../modules/expenses/expense.routes';
+import taskRoutes from '../modules/tasks/task.routes';
+import sessionRoutes from '../modules/sessions/session.routes';
 
 const router = Router();
 
-router.use('/auth', authRoutes);
-router.use('/dashboard', dashboardRoutes);
-router.use('/crm', crmRoutes);
-router.use('/products', productRoutes);
-router.use('/orders', orderRoutes);
-router.use('/sales', salesRoutes);
-router.use('/purchase', purchaseRoutes);
-router.use('/purchases', purchaseRoutes);
-router.use('/vendors', purchaseRoutes);
-router.use('/inventory', inventoryRoutes);
-router.use('/expenses', expenseRoutes);
-router.use('/production', productionRoutes);
-router.use('/dispatch', dispatchRoutes);
-router.use('/finance', financeRoutes);
-router.use('/hr', hrRoutes);
-router.use('/reports', reportsRoutes);
-router.use('/common', commonRoutes);
+export const apiModules: Array<{ prefix: string; tag: string; router: Router }> = [
+  { prefix: '/auth', tag: 'Auth & Setup', router: authRoutes },
+  { prefix: '/dashboard', tag: 'Dashboard', router: dashboardRoutes },
+  { prefix: '/crm', tag: 'CRM & Leads', router: crmRoutes },
+  { prefix: '/products', tag: 'Products & BOM', router: productRoutes },
+  { prefix: '/orders', tag: 'Orders', router: orderRoutes },
+  { prefix: '/sales', tag: 'Sales & Invoices', router: salesRoutes },
+  { prefix: '/purchase', tag: 'Purchase', router: purchaseRoutes },
+  { prefix: '/purchases', tag: 'Purchase (Alias)', router: purchaseRoutes },
+  { prefix: '/vendors', tag: 'Vendors (Purchase Alias)', router: purchaseRoutes },
+  { prefix: '/inventory', tag: 'Inventory & Batches', router: inventoryRoutes },
+  { prefix: '/expenses', tag: 'Expenses', router: expenseRoutes },
+  { prefix: '/production', tag: 'Production', router: productionRoutes },
+  { prefix: '/dispatch', tag: 'Dispatch', router: dispatchRoutes },
+  { prefix: '/finance', tag: 'Finance', router: financeRoutes },
+  { prefix: '/hr', tag: 'HR', router: hrRoutes },
+  { prefix: '/reports', tag: 'Reports', router: reportsRoutes },
+  { prefix: '/common', tag: 'Common (Search & Notifications)', router: commonRoutes },
+  { prefix: '/tasks', tag: 'Tasks & Sub-User Hierarchy', router: taskRoutes },
+  { prefix: '/sessions', tag: 'Login/Logout & Calendar Attendance', router: sessionRoutes }
+];
+
+for (const mod of apiModules) {
+  router.use(mod.prefix, mod.router);
+}
 
 export default router;
 
