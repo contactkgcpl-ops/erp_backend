@@ -13,6 +13,15 @@ export class TaskController {
     }
   }
 
+  static async getTaskClients(req: AuthRequest, res: Response, next: NextFunction) {
+    try {
+      const clients = await TaskService.getTaskClients(req.user!);
+      return res.json({ success: true, data: clients });
+    } catch (err) {
+      next(err);
+    }
+  }
+
   static async getTasks(req: AuthRequest, res: Response, next: NextFunction) {
     try {
       const result = await TaskService.getTasks(req.user!, req.query as any);

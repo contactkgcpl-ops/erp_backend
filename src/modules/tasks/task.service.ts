@@ -230,6 +230,31 @@ export class TaskService {
     });
   }
 
+  /**
+   * Returns active clients in the company so internal staff/admin can assign client tasks.
+   */
+  static async getTaskClients(actor: AuthenticatedUser) {
+    if (isClientUser(actor)) {
+      return [];
+    }
+
+    return prisma.client.findMany({
+      where: {
+        companyId: actor.companyId,
+        isActive: true,
+        deletedAt: null
+      },
+      select: {
+        id: true,
+        userId: true,
+        companyName: true,
+        contactName: true,
+        email: true
+      },
+      orderBy: [{ companyName: 'asc' }]
+    });
+  }
+
   private static async buildVisibilityWhere(
     actor: AuthenticatedUser,
     options: { scope?: string; userId?: string; subUserId?: string }

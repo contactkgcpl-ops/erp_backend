@@ -514,6 +514,39 @@ describe('User Type (STAFF vs CLIENT), Client Portal, Project Tracking & Tasks R
     expect(updInDash.attachments[0].filePath).toContain('project-updates/');
   });
 
+  it('exposes /tasks/clients for Staff/Admin to assign Client tasks and restricts Client assignees to Master Admin', async () => {
+    const staffClientsRes = await request(app)
+      .get('/api/v1/tasks/clients')
+      .set('Authorization', `Bearer ${adminToken}`);
+    expect(staffClientsRes.status).toBe(200);
+    expect(staffClientsRes.body.data.some((c: any) => c.id === clientAId)).toBe(true);
+
+    const clientClientsRes = await request(app)
+      .get('/api/v1/tasks/clients')
+      .set('Authorization', `Bearer ${clientAToken}`);
+    expect(clientClientsRes.status).toBe(200);
+    expect(clientClientsRes.body.data).toEqual([]);
+
+    // Admin assigns a task directly for Client A (even without projectId) -> Client A sees it
+    const clientTaskByAdmin = await request(app)
+      .post('/api/v1/tasks')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({
+        title: 'Upload signed AMC agreement',
+        clientId: clientAId,
+        isClientVisible: true,
+        assignedToId: superAdminId
+      });
+    expect(clientTaskByAdmin.status).toBe(201);
+    expect(clientTaskByAdmin.body.data.clientId).toBe(clientAId);
+    expect(clientTaskByAdmin.body.data.isClientVisible).toBe(true);
+
+    const clientFetchDirectTask = await request(app)
+      .get(`/api/v1/tasks/${clientTaskByAdmin.body.data.id}`)
+      .set('Authorization', `Bearer ${clientAToken}`);
+    expect(clientFetchDirectTask.status).toBe(200);
+  });
+
   it('allows concurrent browser sessions without kicking out previous session and supports /auth/refresh + per-session logout', async () => {
     const staffRow = await prisma.user.findUnique({ where: { id: staffUserId } });
     expect(staffRow?.email).toBeTruthy();

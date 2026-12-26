@@ -9,6 +9,7 @@ const router = Router();
 router.use(authenticateToken);
 
 router.get('/assignees', TaskController.getAssignees);
+router.get('/clients', TaskController.getTaskClients);
 router.get('/my-tasks', TaskController.getMyTasks);
 router.get('/team-tasks', TaskController.getTeamTasks);
 router.get('/summary', TaskController.getSummary);
