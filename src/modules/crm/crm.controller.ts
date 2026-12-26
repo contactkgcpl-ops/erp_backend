@@ -28,7 +28,7 @@ export class CRMController {
 
   static async getAssignees(req: AuthRequest, res: Response, next: NextFunction) {
     try {
-      const assignees = await CRMService.getAssignees(req.user!.companyId);
+      const assignees = await CRMService.getAssignees(req.user!.companyId, req.user);
       return res.json({ success: true, data: assignees });
     } catch (err) {
       next(err);
@@ -257,7 +257,7 @@ export class CRMController {
 
   static async getFollowUps(req: AuthRequest, res: Response, next: NextFunction) {
     try {
-      const result = await CRMService.getFollowUps(req.user!.companyId, req.query);
+      const result = await CRMService.getFollowUps(req.user!.companyId, req.query, req.user);
       return res.json({ success: true, data: result.followUps, ...result });
     } catch (err) {
       next(err);
@@ -266,7 +266,7 @@ export class CRMController {
 
   static async getFollowUpById(req: AuthRequest, res: Response, next: NextFunction) {
     try {
-      const followUp = await CRMService.getFollowUpById(req.params.id, req.user!.companyId);
+      const followUp = await CRMService.getFollowUpById(req.params.id, req.user!.companyId, req.user);
       return res.json({ success: true, data: followUp });
     } catch (err) {
       next(err);
@@ -280,7 +280,8 @@ export class CRMController {
         req.user!.companyId,
         req.user!.id,
         userName,
-        req.body
+        req.body,
+        req.user
       );
 
       await logActivity({
@@ -310,7 +311,8 @@ export class CRMController {
         req.user!.companyId,
         req.user!.id,
         userName,
-        req.body
+        req.body,
+        req.user
       );
 
       await logActivity({
@@ -340,7 +342,8 @@ export class CRMController {
         req.user!.companyId,
         req.user!.id,
         userName,
-        req.body
+        req.body,
+        req.user
       );
 
       await logActivity({
@@ -370,7 +373,8 @@ export class CRMController {
         req.user!.companyId,
         req.user!.id,
         userName,
-        req.body.cancelReason
+        req.body.cancelReason,
+        req.user
       );
 
       await logActivity({
@@ -400,51 +404,6 @@ export class CRMController {
     try {
       const customers = await CRMService.getCustomers(req.user!.companyId, req.query);
       return res.json({ success: true, data: customers });
-    } catch (err) {
-      next(err);
-    }
-  }
-
-  static async createCustomer(req: AuthRequest, res: Response, next: NextFunction) {
-    try {
-      const customer = await CRMService.createCustomer(req.user!.companyId, req.body);
-      return res.status(201).json({ success: true, message: 'Customer registered', data: customer });
-    } catch (err) {
-      next(err);
-    }
-  }
-
-  static async getCustomerById(req: AuthRequest, res: Response, next: NextFunction) {
-    try {
-      const customer = await CRMService.getCustomerById(req.params.id);
-      return res.json({ success: true, data: customer });
-    } catch (err) {
-      next(err);
-    }
-  }
-
-  static async getQuotations(req: AuthRequest, res: Response, next: NextFunction) {
-    try {
-      const quotations = await CRMService.getQuotations(req.user!.companyId);
-      return res.json({ success: true, data: quotations });
-    } catch (err) {
-      next(err);
-    }
-  }
-
-  static async createQuotation(req: AuthRequest, res: Response, next: NextFunction) {
-    try {
-      const quotation = await CRMService.createQuotation(req.user!.companyId, req.user!.id, req.body);
-      return res.status(201).json({ success: true, message: 'Quotation created', data: quotation });
-    } catch (err) {
-      next(err);
-    }
-  }
-
-  static async updateQuotationStatus(req: AuthRequest, res: Response, next: NextFunction) {
-    try {
-      const quotation = await CRMService.updateQuotationStatus(req.params.id, req.body.status);
-      return res.json({ success: true, message: `Quotation status updated`, data: quotation });
     } catch (err) {
       next(err);
     }

@@ -251,10 +251,7 @@ export class QuotationPIService {
         assignedToId: lead.assignedToId || userId,
         createdBy: userId,
         items: {
-          create: computedItems.map((it) => ({
-            ...it,
-            itemId: null
-          }))
+          create: computedItems
         }
       },
       include: { items: true }
@@ -343,7 +340,7 @@ export class QuotationPIService {
           discountAmount,
           taxAmount,
           totalAmount: grandTotal,
-          items: { create: computedItems.map((it) => ({ ...it, itemId: null })) }
+          items: { create: computedItems }
         },
         include: { items: true }
       });
@@ -380,7 +377,7 @@ export class QuotationPIService {
       throw err;
     }
 
-    const partyName = quotation.lead?.companyName || quotation.lead?.leadName || quotation.customer?.name || 'Customer';
+    const partyName = quotation.lead?.companyName || quotation.customer?.name || 'Customer';
     const partyAddress = quotation.lead
       ? formatCompanyAddress(quotation.lead)
       : formatCompanyAddress(quotation.customer || {});
@@ -700,7 +697,7 @@ export class QuotationPIService {
       where: { confirmationToken: token },
       include: {
         company: { select: { name: true, email: true, phone: true, logoUrl: true, address: true, city: true, state: true, taxNumber: true } },
-        lead: { select: { companyName: true, leadName: true, contactPerson: true, email: true, mobile: true } },
+        lead: { select: { companyName: true, contactPerson: true, email: true, mobile: true } },
         items: true
       }
     });
@@ -729,7 +726,7 @@ export class QuotationPIService {
       confirmationRemarks: quotation.confirmationRemarks,
       customerPoNumber: quotation.customerPoNumber,
       company: quotation.company,
-      customerName: quotation.lead?.companyName || quotation.lead?.leadName || 'Valued Customer',
+      customerName: quotation.lead?.companyName || 'Valued Customer',
       contactPerson: quotation.lead?.contactPerson || '',
       items: quotation.items.map((it) => ({
         productName: it.productName,
@@ -915,7 +912,7 @@ export class QuotationPIService {
     const piNumber = await generateDocumentNumber(companyId, 'PROFORMA_INVOICE', 'PI');
 
     const company = await prisma.company.findUnique({ where: { id: companyId } });
-    const customerName = lead?.companyName || lead?.leadName || quotation?.customer?.name || 'Customer';
+    const customerName = lead?.companyName || quotation?.customer?.name || 'Customer';
 
     const created = await prisma.proformaInvoice.create({
       data: {
@@ -1270,9 +1267,10 @@ export class QuotationPIService {
       {
         leadId: lead?.id || undefined,
         quotationId: quotation?.id || undefined,
+        assignedToId: lead?.assignedToId || quotation?.assignedToId || undefined,
         customerId: lead?.customerId || pi?.customerId || quotation?.customerId || undefined,
-        customerName: lead?.companyName || lead?.leadName || pi?.customerName || quotation?.customer?.name || 'Customer',
-        contactPerson: lead?.contactPerson || lead?.leadName || quotation?.customer?.contactPerson,
+        customerName: lead?.companyName || pi?.customerName || quotation?.customer?.name || 'Customer',
+        contactPerson: lead?.contactPerson || lead?.companyName || quotation?.customer?.contactPerson,
         mobile: lead?.mobile || pi?.customerPhone || quotation?.customer?.phone || '0000000000',
         whatsapp: lead?.whatsapp || undefined,
         email: lead?.email || pi?.customerEmail || quotation?.customer?.email || undefined,

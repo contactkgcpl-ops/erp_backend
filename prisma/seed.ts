@@ -562,7 +562,6 @@ async function main() {
       name: 'Larsen & Toubro Heavy Engineering Ltd',
       contactPerson: 'Sunil Deshmukh',
       gstin: '27AAACL0149A1Z9',
-      pan: 'AAACL0149A',
       email: 'sdeshmukh@larsentoubro.com',
       phone: '+91 22 6752 5656',
       billingAddress: 'L&T House, Ballard Estate, Mumbai',
@@ -571,7 +570,6 @@ async function main() {
       state: 'Maharashtra',
       pincode: '400072',
       paymentTerms: 'NET_30',
-      creditLimit: 5000000,
       category: 'OEM',
       currentBalance: 320000
     }
@@ -586,7 +584,6 @@ async function main() {
       name: 'Bharat Electronics Ltd',
       contactPerson: 'Anjali Raman',
       gstin: '29AAACB1944A1ZK',
-      pan: 'AAACB1944A',
       email: 'procurement@bel.co.in',
       phone: '+91 80 2503 9300',
       billingAddress: 'Outer Ring Road, Nagavara, Bangalore',
@@ -595,7 +592,6 @@ async function main() {
       state: 'Karnataka',
       pincode: '560013',
       paymentTerms: 'NET_45',
-      creditLimit: 3000000,
       category: 'OEM',
       currentBalance: 0
     }
@@ -608,31 +604,34 @@ async function main() {
     create: {
       companyId: company.id,
       leadNumber: 'LEAD/26-27/0001',
-      leadName: 'Schneider Electric Enclosure Requirements',
       companyName: 'Schneider Electric India Pvt Ltd',
       contactPerson: 'Rohan Sen',
       mobile: '+91 98334 55667',
       email: 'rohan.sen@se.com',
       source: 'EXHIBITION',
-      industry: 'Electrical Equipment',
-      status: 'PROPOSAL',
+      status: 'PROPOSAL_SENT',
       priority: 'HIGH',
-      expectedValue: 1250000,
+      requirementDetails: 'Requires 500 custom IP65 enclosures for upcoming solar plant project in Gujarat.',
       assignedToId: adminUser?.id || null,
       notes: 'Requires 500 custom IP65 enclosures for upcoming solar plant project in Gujarat.'
     }
   });
 
   if (adminUser) {
-    await prisma.followUp.create({
-      data: {
+    await prisma.leadFollowUp.upsert({
+      where: { followUpNumber: 'FU/26-27/0001' },
+      update: {},
+      create: {
+        companyId: company.id,
+        followUpNumber: 'FU/26-27/0001',
         leadId: sampleLead.id,
-        userId: adminUser.id,
-        followUpDate: new Date(),
-        type: 'MEETING',
+        scheduledDate: new Date(),
+        scheduledTime: '11:00',
+        followUpType: 'MEETING',
+        assignedToId: adminUser.id,
         status: 'COMPLETED',
         notes: 'Discussed technical drawings and sheet metal gauge specifications. Sample to be sent by next week.',
-        nextFollowUpDate: new Date(Date.now() + 5 * 24 * 60 * 60 * 1000)
+        discussionSummary: 'Technical drawings aligned; sample dispatch scheduled.'
       }
     });
   }

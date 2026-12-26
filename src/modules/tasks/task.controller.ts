@@ -51,7 +51,8 @@ export class TaskController {
 
   static async createTask(req: AuthRequest, res: Response, next: NextFunction) {
     try {
-      const task = await TaskService.createTask(req.user!, req.body);
+      const files = req.files as Express.Multer.File[] | undefined;
+      const task = await TaskService.createTask(req.user!, req.body, files);
       await logActivity({
         companyId: req.user!.companyId,
         userId: req.user!.id,
@@ -82,7 +83,8 @@ export class TaskController {
 
   static async updateTask(req: AuthRequest, res: Response, next: NextFunction) {
     try {
-      const task = await TaskService.updateTask(req.user!, req.params.id, req.body);
+      const files = req.files as Express.Multer.File[] | undefined;
+      const task = await TaskService.updateTask(req.user!, req.params.id, req.body, files);
       await logActivity({
         companyId: req.user!.companyId,
         userId: req.user!.id,
@@ -130,11 +132,85 @@ export class TaskController {
 
   static async addComment(req: AuthRequest, res: Response, next: NextFunction) {
     try {
-      const comment = await TaskService.addComment(req.user!, req.params.id, req.body.comment);
+      const files = req.files as Express.Multer.File[] | undefined;
+      const comment = await TaskService.addComment(
+        req.user!,
+        req.params.id,
+        req.body.comment,
+        req.body.isInternal,
+        req.body.attachments,
+        files
+      );
       return res.status(201).json({
         success: true,
         message: 'Comment added successfully',
         data: comment
+      });
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  static async addAttachments(req: AuthRequest, res: Response, next: NextFunction) {
+    try {
+      const files = req.files as Express.Multer.File[] | undefined;
+      const attachments = await TaskService.addAttachments(
+        req.user!,
+        req.params.id,
+        req.body?.attachments,
+        files
+      );
+      return res.status(201).json({
+        success: true,
+        message: 'Documents uploaded successfully',
+        data: attachments
+      });
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  static async getAttachment(req: AuthRequest, res: Response, next: NextFunction) {
+    try {
+      const download = req.query.download === '1' || req.query.download === 'true';
+      if (req.query.raw === '1' || req.query.raw === 'true') {
+        const file = await TaskService.getAttachmentBuffer(
+          req.user!,
+          req.params.id,
+          req.params.attachmentId
+        );
+        const safeName = file.fileName.replace(/["\r\n]/g, '_');
+        res.setHeader('Content-Type', file.mimeType || 'application/octet-stream');
+        res.setHeader(
+          'Content-Disposition',
+          `${download ? 'attachment' : 'inline'}; filename="${safeName}"`
+        );
+        return res.send(file.buffer);
+      }
+
+      const attachment = await TaskService.getAttachment(
+        req.user!,
+        req.params.id,
+        req.params.attachmentId,
+        download
+      );
+      return res.json({ success: true, data: attachment });
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  static async deleteAttachment(req: AuthRequest, res: Response, next: NextFunction) {
+    try {
+      const result = await TaskService.deleteAttachment(
+        req.user!,
+        req.params.id,
+        req.params.attachmentId
+      );
+      return res.json({
+        success: true,
+        message: 'Document removed successfully',
+        data: result
       });
     } catch (err) {
       next(err);

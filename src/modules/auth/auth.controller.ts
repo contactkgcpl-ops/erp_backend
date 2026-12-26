@@ -161,7 +161,12 @@ export class AuthController {
 
   static async createUser(req: AuthRequest, res: Response, next: NextFunction) {
     try {
-      const newUser = await AuthService.createUser(req.user!.companyId, req.body, req.user!.roles);
+      const newUser = await AuthService.createUser(
+        req.user!.companyId,
+        req.body,
+        req.user!.roles,
+        req.user!.id
+      );
       await logActivity({
         companyId: req.user!.companyId,
         userId: req.user!.id,
@@ -183,7 +188,13 @@ export class AuthController {
 
   static async updateUser(req: AuthRequest, res: Response, next: NextFunction) {
     try {
-      const updatedUser = await AuthService.updateUser(req.user!.companyId, req.params.id, req.body, req.user!.roles);
+      const updatedUser = await AuthService.updateUser(
+        req.user!.companyId,
+        req.params.id,
+        req.body,
+        req.user!.roles,
+        req.user!.id
+      );
       await logActivity({
         companyId: req.user!.companyId,
         userId: req.user!.id,
@@ -303,7 +314,13 @@ export class AuthController {
 
   static async resetUserPassword(req: AuthRequest, res: Response, next: NextFunction) {
     try {
-      await AuthService.resetUserPassword(req.user!.companyId, req.params.id, req.body.newPassword, req.user!.roles);
+      const result = await AuthService.resetUserPassword(
+        req.user!.companyId,
+        req.params.id,
+        req.body.newPassword,
+        req.user!.roles,
+        Boolean(req.body.autoGenerate)
+      );
       await logActivity({
         companyId: req.user!.companyId,
         userId: req.user!.id,
@@ -314,7 +331,8 @@ export class AuthController {
       });
       return res.json({
         success: true,
-        message: 'User password reset successfully'
+        message: 'User password reset successfully',
+        data: result
       });
     } catch (err) {
       next(err);

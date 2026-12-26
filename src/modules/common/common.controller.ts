@@ -19,7 +19,21 @@ export class CommonController {
 
   static async markNotificationRead(req: AuthRequest, res: Response, next: NextFunction) {
     try {
-      const updated = await CommonService.markNotificationRead(req.params.id);
+      const updated = await CommonService.markNotificationRead(
+        req.params.id,
+        req.user!.companyId,
+        req.user!.id
+      );
+      return res.json({ success: true, data: updated });
+    } catch (err) { next(err); }
+  }
+
+  static async markAllNotificationsRead(req: AuthRequest, res: Response, next: NextFunction) {
+    try {
+      const updated = await CommonService.markAllNotificationsRead(
+        req.user!.companyId,
+        req.user!.id
+      );
       return res.json({ success: true, data: updated });
     } catch (err) { next(err); }
   }

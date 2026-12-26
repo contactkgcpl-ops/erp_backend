@@ -1,4 +1,6 @@
 import { prisma } from '../../config/db';
+import { AuthenticatedUser } from '../../middleware/auth.middleware';
+import { getDescendantUserIds } from '../../services/hierarchy.service';
 import { generateDocumentNumber } from '../../services/documentSequence.service';
 import { PdfService, DocumentPdfPayload } from '../../services/pdf.service';
 import { InventorySyncService } from '../../services/inventorySync.service';
@@ -6,7 +8,52 @@ import { computeBaseQuantity } from '../../utils/unitConversion';
 import { CreateOrderInput, UpdateOrderInput, OrderQueryFilters } from './order.types';
 import ExcelJS from 'exceljs';
 
+function createHttpError(message: string, statusCode = 400) {
+  const err: any = new Error(message);
+  err.statusCode = statusCode;
+  return err;
+}
+
 export class OrderService {
+  private static async getOrderVisibilityFilter(companyId: string, actor?: AuthenticatedUser) {
+    if (!actor || actor.roles.includes('SUPER_ADMIN')) {
+      return null;
+    }
+    const descendants = await getDescendantUserIds(companyId, actor.id);
+    const visibleIds = [actor.id, ...descendants];
+    return {
+      OR: [
+        { assignedToId: { in: visibleIds } },
+        { createdById: { in: visibleIds } },
+        { lead: { assignedToId: { in: visibleIds } } },
+        { lead: { assignedById: actor.id } }
+      ]
+    };
+  }
+
+  private static async assertOrderAccess(
+    order: {
+      companyId: string;
+      assignedToId?: string | null;
+      createdById?: string | null;
+      lead?: { assignedToId?: string | null; assignedById?: string | null } | null;
+    },
+    actor?: AuthenticatedUser
+  ) {
+    if (!actor || actor.roles.includes('SUPER_ADMIN')) return;
+    const descendants = await getDescendantUserIds(order.companyId, actor.id);
+    const visibleIds = new Set([actor.id, ...descendants]);
+    if (
+      (order.assignedToId && visibleIds.has(order.assignedToId)) ||
+      (order.createdById && visibleIds.has(order.createdById)) ||
+      (order.lead?.assignedToId && visibleIds.has(order.lead.assignedToId)) ||
+      order.lead?.assignedById === actor.id
+    ) {
+      return;
+    }
+    throw createHttpError('Access denied: you do not have permission to access this order', 403);
+  }
+
   // ==========================================
   // HELPERS (CUSTOMERS, EMPLOYEES & COMPANY)
   // ==========================================
@@ -17,9 +64,17 @@ export class OrderService {
     });
   }
 
-  static async getEmployees(companyId: string) {
+  static async getEmployees(companyId: string, actor?: AuthenticatedUser) {
+    if (!actor || actor.roles.includes('SUPER_ADMIN')) {
+      return prisma.user.findMany({
+        where: { companyId, isActive: true },
+        select: { id: true, firstName: true, lastName: true, email: true },
+        orderBy: { firstName: 'asc' }
+      });
+    }
+    const descendants = await getDescendantUserIds(companyId, actor.id);
     return prisma.user.findMany({
-      where: { companyId, isActive: true },
+      where: { companyId, isActive: true, id: { in: [actor.id, ...descendants] } },
       select: { id: true, firstName: true, lastName: true, email: true },
       orderBy: { firstName: 'asc' }
     });
@@ -34,8 +89,10 @@ export class OrderService {
   // ==========================================
   // 1. ORDER DASHBOARD METRICS
   // ==========================================
-  static async getDashboardMetrics(companyId: string, filter?: { startDate?: string; endDate?: string }) {
+  static async getDashboardMetrics(companyId: string, filter?: { startDate?: string; endDate?: string }, actor?: AuthenticatedUser) {
     const where: any = { companyId };
+    const vis = await this.getOrderVisibilityFilter(companyId, actor);
+    if (vis) where.AND = [vis];
 
     if (filter?.startDate || filter?.endDate) {
       where.orderDate = {};
@@ -87,12 +144,14 @@ export class OrderService {
   // ==========================================
   // 2. GET ORDERS (LISTING & FILTERS)
   // ==========================================
-  static async getOrders(companyId: string, query: OrderQueryFilters) {
+  static async getOrders(companyId: string, query: OrderQueryFilters, actor?: AuthenticatedUser) {
     const page = Math.max(1, Number(query.page) || 1);
     const limit = Math.max(1, Math.min(100, Number(query.limit) || 15));
     const skip = (page - 1) * limit;
 
     const where: any = { companyId };
+    const vis = await this.getOrderVisibilityFilter(companyId, actor);
+    if (vis) where.AND = [vis];
 
     // Status filter (supports comma-separated statuses like APPROVED,CONFIRMED,IN_PROGRESS)
     if (query.status && query.status !== 'ALL') {
@@ -235,17 +294,21 @@ export class OrderService {
   // ==========================================
   // EXCEL EXPORT FROM QUERY
   // ==========================================
-  static async exportOrders(companyId: string, query: OrderQueryFilters): Promise<Buffer> {
+  static async exportOrders(companyId: string, query: OrderQueryFilters, actor?: AuthenticatedUser): Promise<Buffer> {
     const where: any = { companyId };
+    const vis = await this.getOrderVisibilityFilter(companyId, actor);
+    if (vis) where.AND = [vis];
 
     if (query.status && query.status !== 'ALL') {
       const s = query.status.toUpperCase();
-      if (s === 'PENDING') {
+      if (s.includes(',')) {
+        where.status = { in: s.split(',').map((x) => x.trim()).filter(Boolean) };
+      } else if (s === 'PENDING') {
         where.status = { in: ['PENDING_APPROVAL', 'PENDING'] };
       } else if (s === 'IN_PROGRESS') {
-        where.status = { in: ['IN_PROGRESS', 'PARTIALLY_COMPLETED'] };
+        where.status = { in: ['CONFIRMED', 'APPROVED', 'IN_PROGRESS', 'PARTIALLY_COMPLETED', 'PARTIALLY_DISPATCHED'] };
       } else {
-        where.status = query.status;
+        where.status = s;
       }
     }
     if (query.paymentStatus && query.paymentStatus !== 'ALL') {
@@ -297,7 +360,7 @@ export class OrderService {
   // ==========================================
   // 3. GET ORDER BY ID (DETAILED VIEW)
   // ==========================================
-  static async getOrderById(id: string, companyId?: string) {
+  static async getOrderById(id: string, companyId?: string, actor?: AuthenticatedUser) {
     const where: any = { id };
     if (companyId) where.companyId = companyId;
 
@@ -346,7 +409,8 @@ export class OrderService {
       }
     });
 
-    if (!order) throw new Error('Order not found');
+    if (!order) throw createHttpError('Order not found', 404);
+    await this.assertOrderAccess(order, actor);
 
     // Resolve inventory itemId & attach real-time stock readiness for each line item
     const resolvedItemIds: string[] = [];
@@ -578,8 +642,7 @@ export class OrderService {
           taxRate,
           taxableAmount: itemTaxable,
           taxAmount: itemTax,
-          totalAmount: itemTotal,
-          remarks: item.remarks || null
+          totalAmount: itemTotal
         });
       }
 
@@ -669,9 +732,7 @@ export class OrderService {
           deliveryContactPerson: data.deliveryContactPerson,
           deliveryContactPhone: data.deliveryContactPhone,
           priority: data.priority || 'MEDIUM',
-          remarks: data.internalRemarks || data.specialInstructions,
           internalRemarks: data.internalRemarks,
-          customerRemarks: data.customerRemarks,
 
           assignedToId: data.assignedToId || null,
           createdById: userId,
@@ -771,14 +832,16 @@ export class OrderService {
     companyId: string,
     data: UpdateOrderInput,
     userId: string,
-    userName: string
+    userName: string,
+    actor?: AuthenticatedUser
   ) {
     const existing = await prisma.salesOrder.findFirst({
       where: { id, companyId },
-      include: { items: true, customer: true }
+      include: { items: true, customer: true, lead: { select: { assignedToId: true, assignedById: true } } }
     });
 
-    if (!existing) throw new Error('Order not found');
+    if (!existing) throw createHttpError('Order not found', 404);
+    await this.assertOrderAccess(existing, actor);
 
     if (['COMPLETED', 'CANCELLED'].includes(existing.status)) {
       throw new Error(`Cannot edit order details while in status ${existing.status}`);
@@ -870,8 +933,7 @@ export class OrderService {
             taxRate,
             taxableAmount: itemTaxable,
             taxAmount: itemTax,
-            totalAmount: itemTotal,
-            remarks: item.remarks || null
+            totalAmount: itemTotal
           });
         }
 
@@ -933,7 +995,6 @@ export class OrderService {
       if (data.deliveryContactPhone !== undefined) updateData.deliveryContactPhone = data.deliveryContactPhone;
       if (data.priority !== undefined) updateData.priority = data.priority;
       if (data.internalRemarks !== undefined) updateData.internalRemarks = data.internalRemarks;
-      if (data.customerRemarks !== undefined) updateData.customerRemarks = data.customerRemarks;
       if (data.assignedToId !== undefined) updateData.assignedToId = data.assignedToId;
 
       const updated = await tx.salesOrder.update({
@@ -1093,12 +1154,15 @@ export class OrderService {
     newStatus: string,
     userId: string,
     userName: string,
-    reason?: string
+    reason?: string,
+    actor?: AuthenticatedUser
   ) {
     const order = await prisma.salesOrder.findFirst({
-      where: { id, companyId }
+      where: { id, companyId },
+      include: { lead: { select: { assignedToId: true, assignedById: true } } }
     });
-    if (!order) throw new Error('Order not found');
+    if (!order) throw createHttpError('Order not found', 404);
+    await this.assertOrderAccess(order, actor);
 
     const validTransitions: Record<string, string[]> = {
       DRAFT: ['NEW', 'CONFIRMED', 'CANCELLED'],
@@ -1181,12 +1245,15 @@ export class OrderService {
     id: string,
     companyId: string,
     userId: string,
-    userName: string
+    userName: string,
+    actor?: AuthenticatedUser
   ) {
     const order = await prisma.salesOrder.findFirst({
-      where: { id, companyId }
+      where: { id, companyId },
+      include: { lead: { select: { assignedToId: true, assignedById: true } } }
     });
-    if (!order) throw new Error('Order not found');
+    if (!order) throw createHttpError('Order not found', 404);
+    await this.assertOrderAccess(order, actor);
 
     if (!['NEW', 'PENDING_APPROVAL'].includes(order.status)) {
       throw new Error(`Order in status ${order.status} cannot be approved`);
@@ -1228,14 +1295,17 @@ export class OrderService {
     companyId: string,
     reason: string,
     userId: string,
-    userName: string
+    userName: string,
+    actor?: AuthenticatedUser
   ) {
-    if (!reason?.trim()) throw new Error('Rejection reason is required');
+    if (!reason?.trim()) throw createHttpError('Rejection reason is required', 400);
 
     const order = await prisma.salesOrder.findFirst({
-      where: { id, companyId }
+      where: { id, companyId },
+      include: { lead: { select: { assignedToId: true, assignedById: true } } }
     });
-    if (!order) throw new Error('Order not found');
+    if (!order) throw createHttpError('Order not found', 404);
+    await this.assertOrderAccess(order, actor);
 
     if (!['PENDING_APPROVAL', 'NEW', 'CONFIRMED', 'APPROVED'].includes(order.status)) {
       throw new Error(`Order in status ${order.status} cannot be rejected`);
@@ -1275,9 +1345,10 @@ export class OrderService {
     companyId: string,
     reason: string,
     userId: string,
-    userName: string
+    userName: string,
+    actor?: AuthenticatedUser
   ) {
-    return this.updateOrderStatus(id, companyId, 'CANCELLED', userId, userName, reason);
+    return this.updateOrderStatus(id, companyId, 'CANCELLED', userId, userName, reason, actor);
   }
 
   // ==========================================
@@ -1288,15 +1359,18 @@ export class OrderService {
     companyId: string,
     payload: { amount: number; paymentMode?: string; referenceNumber?: string; remarks?: string },
     userId: string,
-    userName: string
+    userName: string,
+    actor?: AuthenticatedUser
   ) {
     const amount = Number(payload.amount);
-    if (isNaN(amount) || amount <= 0) throw new Error('Payment amount must be greater than zero');
+    if (isNaN(amount) || amount <= 0) throw createHttpError('Payment amount must be greater than zero', 400);
 
     const order = await prisma.salesOrder.findFirst({
-      where: { id, companyId }
+      where: { id, companyId },
+      include: { lead: { select: { assignedToId: true, assignedById: true } } }
     });
-    if (!order) throw new Error('Order not found');
+    if (!order) throw createHttpError('Order not found', 404);
+    await this.assertOrderAccess(order, actor);
 
     const currentPaid = Number(order.paidAmount || 0);
     const grandTotal = Number(order.grandTotal || 0);
@@ -1342,10 +1416,15 @@ export class OrderService {
     companyId: string,
     docData: { fileName: string; originalName: string; filePath: string; fileType: string; fileSize?: number; documentType?: string },
     userId: string,
-    userName: string
+    userName: string,
+    actor?: AuthenticatedUser
   ) {
-    const order = await prisma.salesOrder.findFirst({ where: { id, companyId } });
-    if (!order) throw new Error('Order not found');
+    const order = await prisma.salesOrder.findFirst({
+      where: { id, companyId },
+      include: { lead: { select: { assignedToId: true, assignedById: true } } }
+    });
+    if (!order) throw createHttpError('Order not found', 404);
+    await this.assertOrderAccess(order, actor);
 
     const doc = await prisma.orderDocument.create({
       data: {
@@ -1374,10 +1453,14 @@ export class OrderService {
     return doc;
   }
 
-  static async getDocuments(orderId: string, companyId?: string) {
+  static async getDocuments(orderId: string, companyId?: string, actor?: AuthenticatedUser) {
     if (companyId) {
-      const order = await prisma.salesOrder.findFirst({ where: { id: orderId, companyId } });
-      if (!order) throw new Error('Order not found');
+      const order = await prisma.salesOrder.findFirst({
+        where: { id: orderId, companyId },
+        include: { lead: { select: { assignedToId: true, assignedById: true } } }
+      });
+      if (!order) throw createHttpError('Order not found', 404);
+      await this.assertOrderAccess(order, actor);
     }
     return prisma.orderDocument.findMany({
       where: { orderId },
@@ -1385,10 +1468,14 @@ export class OrderService {
     });
   }
 
-  static async getActivities(orderId: string, companyId?: string) {
+  static async getActivities(orderId: string, companyId?: string, actor?: AuthenticatedUser) {
     if (companyId) {
-      const order = await prisma.salesOrder.findFirst({ where: { id: orderId, companyId } });
-      if (!order) throw new Error('Order not found');
+      const order = await prisma.salesOrder.findFirst({
+        where: { id: orderId, companyId },
+        include: { lead: { select: { assignedToId: true, assignedById: true } } }
+      });
+      if (!order) throw createHttpError('Order not found', 404);
+      await this.assertOrderAccess(order, actor);
     }
     return prisma.orderActivity.findMany({
       where: { orderId },
@@ -1399,8 +1486,8 @@ export class OrderService {
   // ==========================================
   // 10. GENERATE PDF CONFIRMATION
   // ==========================================
-  static async generateOrderPdf(orderId: string, companyId: string): Promise<Buffer> {
-    const order = await this.getOrderById(orderId, companyId);
+  static async generateOrderPdf(orderId: string, companyId: string, actor?: AuthenticatedUser): Promise<Buffer> {
+    const order = await this.getOrderById(orderId, companyId, actor);
     const company = await prisma.company.findUnique({ where: { id: companyId } });
 
     const pdfPayload: DocumentPdfPayload = {
@@ -1440,7 +1527,7 @@ export class OrderService {
       taxAmount: Number(order.taxAmount),
       discountAmount: Number(order.discountAmount || 0),
       grandTotal: Number(order.grandTotal),
-      notes: order.specialInstructions || order.remarks || undefined,
+      notes: order.specialInstructions || order.internalRemarks || undefined,
       terms: order.deliveryTerms || order.warrantyTerms || undefined
     };
 

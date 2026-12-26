@@ -1,9 +1,11 @@
 import bcrypt from 'bcryptjs';
+import crypto from 'crypto';
 import jwt from 'jsonwebtoken';
 import { prisma } from '../../config/db';
 import { env } from '../../config/env';
 import { AuthenticatedUser } from '../../middleware/auth.middleware';
 import { SessionService } from '../sessions/session.service';
+import { generateDocumentNumber } from '../../services/documentSequence.service';
 import {
   buildUserHierarchyTree,
   getDescendantUserIds,
@@ -22,7 +24,10 @@ const DEFAULT_PERMISSION_MODULES = [
   'FINANCE',
   'HR',
   'REPORTS',
-  'SETTINGS'
+  'SETTINGS',
+  'PROJECTS',
+  'CLIENT_PORTAL',
+  'TASKS'
 ] as const;
 
 const DEFAULT_PERMISSION_ACTIONS = [
@@ -96,6 +101,52 @@ export class AuthService {
       err.statusCode = 400;
       throw err;
     }
+  }
+
+  static generateTemporaryPassword(): string {
+    const token = crypto.randomBytes(5).toString('hex');
+    return `Cl@${token}9`;
+  }
+
+  static async ensureClientSystemRole(companyId: string, client: any = prisma) {
+    await this.ensureDefaultPermissions(client);
+    const clientPermFilters = [
+      { module: 'CLIENT_PORTAL', action: 'VIEW' },
+      { module: 'PROJECTS', action: 'VIEW' },
+      { module: 'TASKS', action: 'VIEW' },
+      { module: 'TASKS', action: 'CREATE' }
+    ];
+    const perms = await client.permission.findMany({
+      where: { OR: clientPermFilters },
+      select: { id: true }
+    });
+
+    let role = await client.role.findFirst({
+      where: { companyId, code: 'CLIENT' },
+      include: { rolePermissions: true }
+    });
+
+    if (!role) {
+      role = await client.role.create({
+        data: {
+          companyId,
+          name: 'Client Portal User',
+          code: 'CLIENT',
+          description: 'Restricted external client portal role (own projects and Super Admin tasks only)',
+          isSystem: true,
+          rolePermissions: {
+            create: perms.map((p: any) => ({ permissionId: p.id }))
+          }
+        },
+        include: { rolePermissions: true }
+      });
+    } else if (role.rolePermissions.length === 0 && perms.length > 0) {
+      await client.rolePermission.createMany({
+        data: perms.map((p: any) => ({ roleId: role.id, permissionId: p.id }))
+      });
+    }
+
+    return role;
   }
 
   static normalizeWebsite(website?: string | null): string | null {
@@ -347,6 +398,9 @@ export class AuthService {
       include: {
         company: true,
         branch: true,
+        clientProfile: {
+          select: { id: true, companyName: true, isActive: true, deletedAt: true }
+        },
         userRoles: {
           include: {
             role: {
@@ -364,6 +418,17 @@ export class AuthService {
     if (!user || !user.isActive) {
       const err: any = new Error('Invalid email or password');
       err.statusCode = 401;
+      throw err;
+    }
+
+    const isClientAccount =
+      user.userType === 'CLIENT' || user.userRoles.some((ur) => ur.role.code === 'CLIENT');
+    if (
+      isClientAccount &&
+      (!user.clientProfile || !user.clientProfile.isActive || user.clientProfile.deletedAt)
+    ) {
+      const err: any = new Error('Client portal account is deactivated. Please contact Administrator.');
+      err.statusCode = 403;
       throw err;
     }
 
@@ -435,6 +500,10 @@ export class AuthService {
         lastName: user.lastName,
         phone: user.phone,
         avatarUrl: user.avatarUrl,
+        userType: isClientAccount ? 'CLIENT' : 'STAFF',
+        clientId: isClientAccount ? (user.clientProfile?.id || null) : null,
+        clientCompanyName: isClientAccount ? (user.clientProfile?.companyName || null) : null,
+        mustChangePassword: Boolean(user.mustChangePassword),
         parentUserId: user.parentUserId,
         company: {
           id: user.company.id,
@@ -503,6 +572,9 @@ export class AuthService {
       include: {
         company: true,
         branch: true,
+        clientProfile: {
+          select: { id: true, companyName: true, contactName: true, phone: true, address: true, isActive: true }
+        },
         parentUser: {
           select: { id: true, firstName: true, lastName: true, email: true }
         },
@@ -538,6 +610,8 @@ export class AuthService {
       }
     }
 
+    const isClientAccount = user.userType === 'CLIENT' || roles.includes('CLIENT');
+
     return {
       id: user.id,
       email: user.email,
@@ -545,6 +619,10 @@ export class AuthService {
       lastName: user.lastName,
       phone: user.phone,
       avatarUrl: user.avatarUrl,
+      userType: isClientAccount ? 'CLIENT' : 'STAFF',
+      clientId: isClientAccount ? (user.clientProfile?.id || null) : null,
+      clientCompanyName: isClientAccount ? (user.clientProfile?.companyName || null) : null,
+      mustChangePassword: Boolean(user.mustChangePassword),
       company: {
         id: user.company.id,
         name: user.company.name,
@@ -582,7 +660,7 @@ export class AuthService {
     const newHash = await bcrypt.hash(newPass, 12);
     await prisma.user.update({
       where: { id: userId },
-      data: { passwordHash: newHash, refreshToken: null }
+      data: { passwordHash: newHash, refreshToken: null, mustChangePassword: false }
     });
 
     return true;
@@ -591,7 +669,8 @@ export class AuthService {
   private static async ensureRoleAssignmentAllowed(
     companyId: string,
     roleIds: string[] | undefined,
-    actorRoles: string[]
+    actorRoles: string[],
+    targetUserType: 'STAFF' | 'CLIENT' = 'STAFF'
   ) {
     if (!roleIds || roleIds.length === 0) {
       return;
@@ -606,6 +685,9 @@ export class AuthService {
     if (!actorRoles.includes('SUPER_ADMIN') && assignedRoles.some((r) => r.code === 'SUPER_ADMIN')) {
       throw createHttpError('Security Violation: Only Super Admin can assign the Super Administrator role.', 403, 'roleIds');
     }
+    if (targetUserType === 'STAFF' && assignedRoles.some((r) => r.code === 'CLIENT')) {
+      throw createHttpError('Use User Type "CLIENT" to create or manage Client Portal accounts.', 400, 'roleIds');
+    }
   }
 
   static async getUsers(companyId: string) {
@@ -613,6 +695,13 @@ export class AuthService {
       where: { companyId },
       include: {
         branch: true,
+        clientProfile: {
+          include: {
+            _count: {
+              select: { projects: { where: { deletedAt: null } } }
+            }
+          }
+        },
         parentUser: {
           select: { id: true, firstName: true, lastName: true, email: true }
         },
@@ -626,45 +715,218 @@ export class AuthService {
       orderBy: { createdAt: 'desc' }
     });
 
-    return users.map(u => ({
-      id: u.id,
-      email: u.email,
-      firstName: u.firstName,
-      lastName: u.lastName,
-      phone: u.phone,
-      isActive: u.isActive,
-      lastLoginAt: u.lastLoginAt,
-      branchId: u.branchId,
-      branch: u.branch ? u.branch.name : 'All Branches / Head Office',
-      parentUserId: u.parentUserId,
-      parentUser: u.parentUser,
-      subUsersCount: u._count.subUsers,
-      roleIds: u.userRoles.map(ur => ur.roleId),
-      roles: u.userRoles.map(ur => ur.role.name),
-      roleDetails: u.userRoles.map(ur => ({ id: ur.role.id, name: ur.role.name, code: ur.role.code }))
-    }));
+    return users.map(u => {
+      const isClient = u.userType === 'CLIENT' || u.userRoles.some((ur) => ur.role.code === 'CLIENT');
+      return {
+        id: u.id,
+        email: u.email,
+        firstName: u.firstName,
+        lastName: u.lastName,
+        phone: u.phone,
+        userType: isClient ? 'CLIENT' : 'STAFF',
+        mustChangePassword: Boolean(u.mustChangePassword),
+        isActive: u.isActive,
+        lastLoginAt: u.lastLoginAt,
+        branchId: u.branchId,
+        branch: u.branch ? u.branch.name : 'All Branches / Head Office',
+        parentUserId: u.parentUserId,
+        parentUser: u.parentUser,
+        subUsersCount: u._count.subUsers,
+        clientId: u.clientProfile?.id || null,
+        clientProfile: u.clientProfile
+          ? {
+              id: u.clientProfile.id,
+              companyName: u.clientProfile.companyName,
+              contactName: u.clientProfile.contactName,
+              address: u.clientProfile.address,
+              notes: u.clientProfile.notes,
+              isActive: u.clientProfile.isActive,
+              projectsCount: u.clientProfile._count.projects
+            }
+          : null,
+        roleIds: u.userRoles.map(ur => ur.roleId),
+        roles: u.userRoles.map(ur => ur.role.name),
+        roleDetails: u.userRoles.map(ur => ({ id: ur.role.id, name: ur.role.name, code: ur.role.code }))
+      };
+    });
   }
 
   static async createUser(companyId: string, data: {
     email: string;
-    password: string;
+    password?: string;
+    autoGeneratePassword?: boolean;
     firstName: string;
-    lastName: string;
+    lastName?: string;
     phone?: string;
     branchId?: string;
     parentUserId?: string | null;
-    roleIds: string[];
-  }, actorRoles: string[] = []) {
-    this.validatePasswordStrength(data.password);
+    roleIds?: string[];
+    userType?: 'STAFF' | 'CLIENT';
+    mustChangePassword?: boolean;
+    clientCompanyName?: string;
+    clientAddress?: string;
+    clientNotes?: string;
+    project?: {
+      name: string;
+      code?: string;
+      description?: string;
+      startDate?: string;
+      expectedEndDate?: string;
+      status?: string;
+      milestones?: Array<{
+        title: string;
+        description?: string;
+        dueDate?: string;
+        sortOrder?: number;
+      }>;
+    };
+  }, actorRoles: string[] = [], actorId?: string) {
+    const requestedType = String(data.userType || 'STAFF').toUpperCase() === 'CLIENT' ? 'CLIENT' : 'STAFF';
+
+    if (requestedType === 'CLIENT' && !actorRoles.includes('SUPER_ADMIN')) {
+      throw createHttpError('Forbidden: Only Super Admin can create Client portal users.', 403, 'userType');
+    }
+
+    const cleanEmail = data.email?.toLowerCase().trim();
+    if (!cleanEmail) {
+      throw createHttpError('Email address is required.', 400, 'email');
+    }
 
     const existing = await prisma.user.findUnique({
-      where: { email: data.email.toLowerCase().trim() }
+      where: { email: cleanEmail }
     });
     if (existing) {
       throw createHttpError('A user with this email address already exists.', 409, 'email');
     }
 
-    await this.ensureRoleAssignmentAllowed(companyId, data.roleIds, actorRoles);
+    if (requestedType === 'CLIENT') {
+      const clientCompanyName = data.clientCompanyName?.trim();
+      if (!clientCompanyName) {
+        throw createHttpError('Client Company / Brand Name is required.', 400, 'clientCompanyName');
+      }
+
+      const existingClient = await prisma.client.findFirst({
+        where: { companyId, email: cleanEmail, deletedAt: null }
+      });
+      if (existingClient) {
+        throw createHttpError('A client with this email already exists in this company.', 409, 'email');
+      }
+
+      const rawPassword = data.autoGeneratePassword || !data.password?.trim()
+        ? (data.autoGeneratePassword ? this.generateTemporaryPassword() : '')
+        : data.password.trim();
+
+      this.validatePasswordStrength(rawPassword);
+      const passwordHash = await bcrypt.hash(rawPassword, 12);
+
+      const created = await prisma.$transaction(async (tx) => {
+        const clientRole = await this.ensureClientSystemRole(companyId, tx);
+
+        const newUser = await tx.user.create({
+          data: {
+            companyId,
+            email: cleanEmail,
+            passwordHash,
+            firstName: data.firstName.trim(),
+            lastName: (data.lastName || '').trim(),
+            phone: data.phone?.trim() || null,
+            branchId: null,
+            parentUserId: null,
+            userType: 'CLIENT',
+            mustChangePassword: Boolean(data.mustChangePassword),
+            userRoles: {
+              create: [{ roleId: clientRole.id }]
+            }
+          },
+          include: {
+            userRoles: { include: { role: true } }
+          }
+        });
+
+        const clientRecord = await tx.client.create({
+          data: {
+            companyId,
+            userId: newUser.id,
+            companyName: clientCompanyName,
+            contactName: `${data.firstName.trim()} ${(data.lastName || '').trim()}`.trim(),
+            email: cleanEmail,
+            phone: data.phone?.trim() || null,
+            address: data.clientAddress?.trim() || null,
+            notes: data.clientNotes?.trim() || null,
+            isActive: true,
+            createdById: actorId || newUser.id
+          }
+        });
+
+        let createdProject: any = null;
+        if (data.project && data.project.name?.trim()) {
+          const projectCode = data.project.code?.trim()
+            ? data.project.code.trim().toUpperCase()
+            : await generateDocumentNumber(companyId, 'PROJECT', 'PRJ', tx);
+
+          const duplicateProject = await tx.project.findFirst({
+            where: { companyId, code: projectCode, deletedAt: null }
+          });
+          if (duplicateProject) {
+            throw createHttpError(`Project code "${projectCode}" already exists.`, 409, 'project.code');
+          }
+
+          const rawMilestones = Array.isArray(data.project.milestones)
+            ? data.project.milestones.filter((m) => m?.title?.trim())
+            : [];
+
+          createdProject = await tx.project.create({
+            data: {
+              companyId,
+              clientId: clientRecord.id,
+              code: projectCode,
+              name: data.project.name.trim(),
+              description: data.project.description?.trim() || null,
+              status: data.project.status || 'PLANNING',
+              progressPercent: 0,
+              autoCalculateProgress: true,
+              startDate: data.project.startDate ? new Date(data.project.startDate) : null,
+              expectedEndDate: data.project.expectedEndDate ? new Date(data.project.expectedEndDate) : null,
+              createdById: actorId || newUser.id,
+              milestones:
+                rawMilestones.length > 0
+                  ? {
+                      create: rawMilestones.map((m, idx) => ({
+                        title: m.title.trim(),
+                        description: m.description?.trim() || null,
+                        status: 'TODO',
+                        sortOrder: m.sortOrder !== undefined ? Number(m.sortOrder) : idx + 1,
+                        dueDate: m.dueDate ? new Date(m.dueDate) : null
+                      }))
+                    }
+                  : undefined
+            },
+            include: { milestones: { orderBy: { sortOrder: 'asc' } } }
+          });
+        }
+
+        return { newUser, clientRecord, createdProject };
+      });
+
+      const { passwordHash: _ph, refreshToken: _rt, ...safeUser } = created.newUser;
+      return {
+        ...safeUser,
+        userType: 'CLIENT',
+        clientId: created.clientRecord.id,
+        clientProfile: created.clientRecord,
+        temporaryPassword: rawPassword,
+        ...(created.createdProject ? { project: created.createdProject } : {})
+      };
+    }
+
+    // Standard STAFF creation
+    if (!data.password) {
+      throw createHttpError('Initial password is required.', 400, 'password');
+    }
+    this.validatePasswordStrength(data.password);
+
+    const roleIds = Array.isArray(data.roleIds) ? data.roleIds : [];
+    await this.ensureRoleAssignmentAllowed(companyId, roleIds, actorRoles, 'STAFF');
     const validatedParentId = await validateParentUserAssignment(companyId, null, data.parentUserId);
 
     const passwordHash = await bcrypt.hash(data.password, 12);
@@ -672,15 +934,17 @@ export class AuthService {
     const newUser = await prisma.user.create({
       data: {
         companyId,
-        email: data.email.toLowerCase().trim(),
+        email: cleanEmail,
         passwordHash,
         firstName: data.firstName.trim(),
-        lastName: data.lastName.trim(),
+        lastName: (data.lastName || '').trim(),
         phone: data.phone || null,
         branchId: data.branchId || null,
         parentUserId: validatedParentId,
+        userType: 'STAFF',
+        mustChangePassword: Boolean(data.mustChangePassword),
         userRoles: {
-          create: (data.roleIds || []).map(roleId => ({
+          create: roleIds.map(roleId => ({
             roleId
           }))
         }
@@ -706,10 +970,18 @@ export class AuthService {
     branchId?: string | null;
     parentUserId?: string | null;
     roleIds?: string[];
-  }, actorRoles: string[] = []) {
+    userType?: 'STAFF' | 'CLIENT';
+    mustChangePassword?: boolean;
+    clientCompanyName?: string;
+    clientAddress?: string;
+    clientNotes?: string;
+  }, actorRoles: string[] = [], actorId?: string) {
     const user = await prisma.user.findFirst({
       where: { id: userId, companyId },
-      include: { userRoles: { include: { role: true } } }
+      include: {
+        clientProfile: true,
+        userRoles: { include: { role: true } }
+      }
     });
     if (!user) throw createHttpError('User not found in this company.', 404);
 
@@ -718,8 +990,102 @@ export class AuthService {
       throw createHttpError('Security Violation: Only Super Admin can modify a Super Administrator account.', 403);
     }
 
+    const nextUserType: 'STAFF' | 'CLIENT' =
+      data.userType !== undefined
+        ? (String(data.userType).toUpperCase() === 'CLIENT' ? 'CLIENT' : 'STAFF')
+        : (user.userType === 'CLIENT' ? 'CLIENT' : 'STAFF');
+
+    if (nextUserType === 'CLIENT' && !actorRoles.includes('SUPER_ADMIN')) {
+      throw createHttpError('Forbidden: Only Super Admin can manage Client portal users.', 403);
+    }
+
+    if (nextUserType === 'CLIENT' && targetIsSuperAdmin) {
+      throw createHttpError('Cannot convert a Super Administrator account to a Client account.', 400);
+    }
+
+    const cleanEmail = data.email ? data.email.toLowerCase().trim() : user.email;
+    if (data.email && cleanEmail !== user.email.toLowerCase()) {
+      const emailExists = await prisma.user.findUnique({
+        where: { email: cleanEmail }
+      });
+      if (emailExists) throw createHttpError('Email address is already in use by another user.', 409, 'email');
+    }
+
+    if (nextUserType === 'CLIENT') {
+      const clientCompanyName =
+        data.clientCompanyName !== undefined
+          ? data.clientCompanyName.trim()
+          : user.clientProfile?.companyName;
+      if (!clientCompanyName) {
+        throw createHttpError('Client Company / Brand Name is required.', 400, 'clientCompanyName');
+      }
+
+      const result = await prisma.$transaction(async (tx) => {
+        const clientRole = await this.ensureClientSystemRole(companyId, tx);
+
+        const updatedUser = await tx.user.update({
+          where: { id: userId },
+          data: {
+            firstName: data.firstName?.trim() ?? user.firstName,
+            lastName: data.lastName !== undefined ? data.lastName.trim() : user.lastName,
+            email: cleanEmail,
+            phone: data.phone !== undefined ? (data.phone?.trim() || null) : user.phone,
+            branchId: null,
+            parentUserId: null,
+            userType: 'CLIENT',
+            mustChangePassword:
+              data.mustChangePassword !== undefined ? data.mustChangePassword : user.mustChangePassword
+          }
+        });
+
+        await tx.userRole.deleteMany({ where: { userId } });
+        await tx.userRole.create({
+          data: { userId, roleId: clientRole.id }
+        });
+
+        const contactName = `${updatedUser.firstName} ${updatedUser.lastName}`.trim();
+        let clientRecord;
+        if (user.clientProfile) {
+          clientRecord = await tx.client.update({
+            where: { id: user.clientProfile.id },
+            data: {
+              companyName: clientCompanyName,
+              contactName,
+              email: cleanEmail,
+              phone: updatedUser.phone,
+              address: data.clientAddress !== undefined ? (data.clientAddress?.trim() || null) : user.clientProfile.address,
+              notes: data.clientNotes !== undefined ? (data.clientNotes?.trim() || null) : user.clientProfile.notes,
+              isActive: updatedUser.isActive,
+              deletedAt: null
+            }
+          });
+        } else {
+          clientRecord = await tx.client.create({
+            data: {
+              companyId,
+              userId,
+              companyName: clientCompanyName,
+              contactName,
+              email: cleanEmail,
+              phone: updatedUser.phone,
+              address: data.clientAddress?.trim() || null,
+              notes: data.clientNotes?.trim() || null,
+              isActive: updatedUser.isActive,
+              createdById: actorId || userId
+            }
+          });
+        }
+
+        return { updatedUser, clientRecord };
+      });
+
+      const { passwordHash: _ph, refreshToken: _rt, ...safeUpdated } = result.updatedUser;
+      return { ...safeUpdated, clientProfile: result.clientRecord, clientId: result.clientRecord.id };
+    }
+
+    // STAFF update path
     if (Array.isArray(data.roleIds)) {
-      await this.ensureRoleAssignmentAllowed(companyId, data.roleIds, actorRoles);
+      await this.ensureRoleAssignmentAllowed(companyId, data.roleIds, actorRoles, 'STAFF');
     }
 
     const validatedParentId =
@@ -727,22 +1093,16 @@ export class AuthService {
         ? await validateParentUserAssignment(companyId, userId, data.parentUserId)
         : user.parentUserId;
 
-    if (data.email && data.email.toLowerCase() !== user.email.toLowerCase()) {
-      const emailExists = await prisma.user.findUnique({
-        where: { email: data.email.toLowerCase() }
-      });
-      if (emailExists) throw createHttpError('Email address is already in use by another user.', 409, 'email');
-    }
-
     const updated = await prisma.user.update({
       where: { id: userId },
       data: {
-        firstName: data.firstName ?? user.firstName,
-        lastName: data.lastName ?? user.lastName,
-        email: data.email ? data.email.toLowerCase().trim() : user.email,
+        firstName: data.firstName?.trim() ?? user.firstName,
+        lastName: data.lastName !== undefined ? data.lastName.trim() : user.lastName,
+        email: cleanEmail,
         phone: data.phone !== undefined ? data.phone : user.phone,
         branchId: data.branchId !== undefined ? (data.branchId || null) : user.branchId,
-        parentUserId: validatedParentId
+        parentUserId: validatedParentId,
+        userType: 'STAFF'
       },
       include: {
         parentUser: {
@@ -750,6 +1110,13 @@ export class AuthService {
         }
       }
     });
+
+    if (user.clientProfile) {
+      await prisma.client.update({
+        where: { id: user.clientProfile.id },
+        data: { isActive: false }
+      });
+    }
 
     if (Array.isArray(data.roleIds)) {
       await prisma.userRole.deleteMany({ where: { userId } });
@@ -902,6 +1269,11 @@ export class AuthService {
       }
     });
 
+    await prisma.client.updateMany({
+      where: { userId: targetUserId, deletedAt: null },
+      data: { isActive: newStatus }
+    });
+
     if (!newStatus) {
       await SessionService.closeAllUserSessions(targetUserId, 'FORCED');
     }
@@ -909,8 +1281,15 @@ export class AuthService {
     return { id: updated.id, isActive: updated.isActive };
   }
 
-  static async resetUserPassword(companyId: string, targetUserId: string, newPass: string, actorRoles: string[] = []) {
-    this.validatePasswordStrength(newPass?.trim());
+  static async resetUserPassword(
+    companyId: string,
+    targetUserId: string,
+    newPass: string | undefined,
+    actorRoles: string[] = [],
+    autoGenerate = false
+  ) {
+    const resolvedPass = autoGenerate ? this.generateTemporaryPassword() : newPass?.trim() || '';
+    this.validatePasswordStrength(resolvedPass);
 
     const user = await prisma.user.findFirst({
       where: { id: targetUserId, companyId },
@@ -923,18 +1302,27 @@ export class AuthService {
       throw createHttpError('Security Violation: Only Super Admin can reset a Super Administrator password.', 403);
     }
 
-    const passwordHash = await bcrypt.hash(newPass.trim(), 12);
+    const passwordHash = await bcrypt.hash(resolvedPass, 12);
+    const isClientAccount =
+      user.userType === 'CLIENT' || user.userRoles.some((ur) => ur.role.code === 'CLIENT');
+
     await prisma.user.update({
       where: { id: targetUserId },
       data: {
         passwordHash,
-        refreshToken: null // Force re-login with new password
+        refreshToken: null, // Force re-login with new password
+        mustChangePassword: isClientAccount ? true : user.mustChangePassword
       }
     });
 
     await SessionService.closeAllUserSessions(targetUserId, 'FORCED');
 
-    return true;
+    return {
+      reset: true,
+      email: user.email,
+      ...(autoGenerate ? { temporaryPassword: resolvedPass } : {}),
+      mustChangePassword: isClientAccount ? true : user.mustChangePassword
+    };
   }
 
   static async deleteUser(companyId: string, targetUserId: string, currentUserId: string, actorRoles: string[] = []) {
@@ -944,7 +1332,10 @@ export class AuthService {
 
     const user = await prisma.user.findFirst({
       where: { id: targetUserId, companyId },
-      include: { userRoles: { include: { role: true } } }
+      include: {
+        clientProfile: true,
+        userRoles: { include: { role: true } }
+      }
     });
     if (!user) throw createHttpError('User not found.', 404);
 
@@ -954,6 +1345,22 @@ export class AuthService {
     }
 
     await SessionService.closeAllUserSessions(targetUserId, 'FORCED');
+
+    if (user.clientProfile) {
+      await prisma.client.update({
+        where: { id: user.clientProfile.id },
+        data: { isActive: false, deletedAt: new Date() }
+      });
+      await prisma.user.update({
+        where: { id: targetUserId },
+        data: { isActive: false, refreshToken: null }
+      });
+      return {
+        deleted: false,
+        deactivated: true,
+        message: 'Client portal account deactivated and soft-deleted.'
+      };
+    }
 
     try {
       await prisma.userRole.deleteMany({ where: { userId: targetUserId } });

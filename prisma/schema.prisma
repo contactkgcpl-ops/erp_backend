@@ -71,6 +71,8 @@ model Company {
   emailConfig          EmailConfig?
   proformaInvoices     ProformaInvoice[]
   emailLogs            EmailLog[]
+  clients              Client[]
+  projects             Project[]
 }
 
 model Branch {
@@ -118,13 +120,14 @@ model User {
   lastName            String
   phone               String?
   avatarUrl           String?
+  userType            String           @default("STAFF") // STAFF | CLIENT
+  mustChangePassword  Boolean          @default(false)
   isActive            Boolean          @default(true)
   lastLoginAt         DateTime?
   refreshToken        String?
   createdAt           DateTime         @default(now())
   updatedAt           DateTime         @updatedAt
   activityLogs        ActivityLog[]
-  followUps           FollowUp[]
   leadsConverted      Lead[]           @relation("ConvertedLeads")
   leadsCreated        Lead[]           @relation("CreatedLeads")
   leadsAssignedBy     Lead[]           @relation("AssignedByLeads")
@@ -134,10 +137,16 @@ model User {
   approvedSalesOrders SalesOrder[]     @relation("ApprovedSalesOrders")
   createdSalesOrders  SalesOrder[]     @relation("CreatedSalesOrders")
   assignedSalesOrders SalesOrder[]     @relation("AssignedSalesOrders")
-  tasksCreated        Task[]           @relation("CreatedTasks")
-  tasksAssigned       Task[]           @relation("AssignedTasks")
-  taskComments        TaskComment[]
-  sessionLogs         UserSessionLog[]
+  tasksCreated             Task[]                    @relation("CreatedTasks")
+  tasksAssigned            Task[]                    @relation("AssignedTasks")
+  taskComments             TaskComment[]
+  taskAttachments          TaskAttachment[]          @relation("UploadedTaskAttachments")
+  sessionLogs              UserSessionLog[]
+  clientProfile            Client?                   @relation("ClientLoginUser")
+  clientsCreated           Client[]                  @relation("CreatedClients")
+  projectsCreated          Project[]                 @relation("CreatedProjects")
+  projectUpdates           ProjectUpdate[]           @relation("CreatedProjectUpdates")
+  projectUpdateAttachments ProjectUpdateAttachment[] @relation("UploadedProjectUpdateAttachments")
   parentUser          User?            @relation("UserHierarchy", fields: [parentUserId], references: [id], onDelete: SetNull)
   subUsers            User[]           @relation("UserHierarchy")
   employee            Employee?        @relation(fields: [employeeId], references: [id])
@@ -242,11 +251,8 @@ model Lead {
   id                  String         @id @default(uuid())
   companyId           String
   leadNumber          String         @unique
-  leadName            String
   companyName         String?
-  industry            String?
   website             String?
-  country             String?        @default("India")
   state               String?        @default("Maharashtra")
   city                String?
   address             String?
@@ -275,7 +281,6 @@ model Lead {
   notes               String?
   createdAt           DateTime       @default(now())
   updatedAt           DateTime       @updatedAt
-  legacyFollowUps     FollowUp[]
   order               SalesOrder?    @relation("LeadOrder", fields: [orderId], references: [id])
   customer            Customer?      @relation(fields: [customerId], references: [id])
   convertedBy         User?          @relation("ConvertedLeads", fields: [convertedById], references: [id])
@@ -302,7 +307,6 @@ model Customer {
   name            String
   contactPerson   String?
   gstin           String?
-  pan             String?
   email           String?
   phone           String
   billingAddress  String
@@ -311,9 +315,7 @@ model Customer {
   state           String
   pincode         String?
   paymentTerms    String?           @default("NET_30")
-  creditLimit     Decimal           @default(0)
   category        String?           @default("WHOLESALE")
-  openingBalance  Decimal           @default(0)
   currentBalance  Decimal           @default(0)
   isActive        Boolean           @default(true)
   createdAt       DateTime          @default(now())
@@ -321,7 +323,6 @@ model Customer {
   company         Company           @relation(fields: [companyId], references: [id], onDelete: Cascade)
   payments        CustomerPayment[]
   dispatchNotes   DispatchNote[]
-  followUps       FollowUp[]
   leads           Lead[]
   quotations      Quotation[]
   proformaInvoices ProformaInvoice[]
@@ -377,23 +378,6 @@ model LeadActivity {
   @@index([createdAt])
 }
 
-model FollowUp {
-  id               String    @id @default(uuid())
-  leadId           String?
-  customerId       String?
-  userId           String
-  followUpDate     DateTime
-  type             String    @default("CALL")
-  status           String    @default("PENDING")
-  notes            String
-  nextFollowUpDate DateTime?
-  createdAt        DateTime  @default(now())
-  updatedAt        DateTime  @updatedAt
-  user             User      @relation(fields: [userId], references: [id], onDelete: Cascade)
-  customer         Customer? @relation(fields: [customerId], references: [id], onDelete: Cascade)
-  lead             Lead?     @relation(fields: [leadId], references: [id], onDelete: Cascade)
-}
-
 model Quotation {
   id                   String            @id @default(uuid())
   companyId            String
@@ -442,7 +426,6 @@ model Quotation {
 model QuotationItem {
   id              String    @id @default(uuid())
   quotationId     String
-  itemId          String?
   productCode     String?
   productName     String    @default("")
   hsnCode         String?
@@ -455,7 +438,6 @@ model QuotationItem {
   taxRate         Decimal   @default(18)
   taxAmount       Decimal   @default(0)
   totalAmount     Decimal
-  item            Item?     @relation(fields: [itemId], references: [id])
   quotation       Quotation @relation(fields: [quotationId], references: [id], onDelete: Cascade)
 }
 
@@ -499,9 +481,7 @@ model SalesOrder {
   deliveryContactPerson String?
   deliveryContactPhone  String?
   priority              String            @default("MEDIUM")
-  remarks               String?
   internalRemarks       String?
-  customerRemarks       String?
   assignedToId          String?
   createdById           String?
   approvedById          String?
@@ -556,7 +536,6 @@ model SalesOrderItem {
   taxableAmount       Decimal    @default(0)
   taxAmount           Decimal    @default(0)
   totalAmount         Decimal
-  remarks             String?
   item                Item?      @relation(fields: [itemId], references: [id])
   salesOrder          SalesOrder @relation(fields: [salesOrderId], references: [id], onDelete: Cascade)
 
@@ -1062,7 +1041,6 @@ model Item {
   poItems            PurchaseOrderItem[]
   prItems            PurchaseRequisitionItem[]
   qualityInspections QualityInspection[]
-  quotationItems     QuotationItem[]
   invoiceItems       SalesInvoiceItem[]
   salesOrderItems    SalesOrderItem[]
   batches            StockBatch[]
@@ -1517,45 +1495,76 @@ model Expense {
 }
 
 model Task {
-  id           String        @id @default(uuid())
-  companyId    String
-  taskNumber   String
-  title        String
-  description  String?
-  status       String        @default("TODO") // TODO, IN_PROGRESS, ON_HOLD, COMPLETED, CANCELLED
-  priority     String        @default("MEDIUM") // LOW, MEDIUM, HIGH, URGENT
-  taskDate     DateTime      @default(now())
-  dueDate      DateTime?
-  completedAt  DateTime?
-  createdById  String
-  assignedToId String?
-  remarks      String?
-  createdAt    DateTime      @default(now())
-  updatedAt    DateTime      @updatedAt
-  company      Company       @relation(fields: [companyId], references: [id], onDelete: Cascade)
-  createdBy    User          @relation("CreatedTasks", fields: [createdById], references: [id])
-  assignedTo   User?         @relation("AssignedTasks", fields: [assignedToId], references: [id], onDelete: SetNull)
-  comments     TaskComment[]
+  id              String        @id @default(uuid())
+  companyId       String
+  taskNumber      String
+  title           String
+  description     String?
+  status          String        @default("TODO") // TODO, IN_PROGRESS, ON_HOLD, COMPLETED, CANCELLED
+  priority        String        @default("MEDIUM") // LOW, MEDIUM, HIGH, URGENT
+  taskDate        DateTime      @default(now())
+  dueDate         DateTime?
+  completedAt     DateTime?
+  createdById     String
+  assignedToId    String?
+  clientId        String?
+  projectId       String?
+  source          String        @default("INTERNAL") // INTERNAL | CLIENT
+  isClientVisible Boolean       @default(false)
+  remarks         String?
+  createdAt       DateTime      @default(now())
+  updatedAt       DateTime      @updatedAt
+  company         Company       @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  createdBy       User          @relation("CreatedTasks", fields: [createdById], references: [id])
+  assignedTo      User?         @relation("AssignedTasks", fields: [assignedToId], references: [id], onDelete: SetNull)
+  client          Client?       @relation(fields: [clientId], references: [id], onDelete: SetNull)
+  project         Project?         @relation(fields: [projectId], references: [id], onDelete: SetNull)
+  comments        TaskComment[]
+  attachments     TaskAttachment[]
 
   @@unique([companyId, taskNumber])
   @@index([companyId, assignedToId, status])
   @@index([companyId, createdById])
   @@index([companyId, taskDate])
+  @@index([companyId, clientId, isClientVisible])
+  @@index([companyId, projectId])
+  @@index([companyId, source])
 }
 
 model TaskComment {
-  id        String   @id @default(uuid())
-  taskId    String
-  userId    String
-  action    String   @default("COMMENT") // CREATED, UPDATED, STATUS_CHANGED, REASSIGNED, COMMENT
-  comment   String?
-  oldStatus String?
-  newStatus String?
-  createdAt DateTime @default(now())
-  task      Task     @relation(fields: [taskId], references: [id], onDelete: Cascade)
-  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  id          String           @id @default(uuid())
+  taskId      String
+  userId      String
+  action      String           @default("COMMENT") // CREATED, UPDATED, STATUS_CHANGED, REASSIGNED, COMMENT
+  comment     String?
+  oldStatus   String?
+  newStatus   String?
+  isInternal  Boolean          @default(false)
+  createdAt   DateTime         @default(now())
+  task        Task             @relation(fields: [taskId], references: [id], onDelete: Cascade)
+  user        User             @relation(fields: [userId], references: [id], onDelete: Cascade)
+  attachments TaskAttachment[]
 
   @@index([taskId, createdAt])
+}
+
+model TaskAttachment {
+  id              String       @id @default(uuid())
+  taskId          String
+  commentId       String?
+  fileName        String
+  mimeType        String
+  fileSize        Int
+  filePath        String
+  storageProvider String       @default("LOCAL") // R2 | LOCAL
+  uploadedById    String?
+  createdAt       DateTime     @default(now())
+  task            Task         @relation(fields: [taskId], references: [id], onDelete: Cascade)
+  comment         TaskComment? @relation(fields: [commentId], references: [id], onDelete: SetNull)
+  uploadedBy      User?        @relation("UploadedTaskAttachments", fields: [uploadedById], references: [id], onDelete: SetNull)
+
+  @@index([taskId, createdAt])
+  @@index([commentId])
 }
 
 model UserSessionLog {
@@ -1681,4 +1690,107 @@ model ProformaInvoiceItem {
   taxAmount         Decimal         @default(0)
   totalAmount       Decimal
   proformaInvoice   ProformaInvoice @relation(fields: [proformaInvoiceId], references: [id], onDelete: Cascade)
+}
+
+model Client {
+  id          String    @id @default(uuid())
+  companyId   String
+  userId      String    @unique
+  companyName String
+  contactName String
+  email       String
+  phone       String?
+  address     String?
+  notes       String?
+  isActive    Boolean   @default(true)
+  createdById String
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+  deletedAt   DateTime?
+  company     Company   @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  user        User      @relation("ClientLoginUser", fields: [userId], references: [id], onDelete: Cascade)
+  createdBy   User      @relation("CreatedClients", fields: [createdById], references: [id])
+  projects    Project[]
+  tasks       Task[]
+
+  @@unique([companyId, email])
+  @@index([companyId, isActive])
+  @@index([companyId, deletedAt])
+}
+
+model Project {
+  id                    String             @id @default(uuid())
+  companyId             String
+  clientId              String
+  code                  String
+  name                  String
+  description           String?
+  status                String             @default("PLANNING") // PLANNING | IN_PROGRESS | ON_HOLD | COMPLETED | CANCELLED
+  progressPercent       Decimal            @default(0)
+  autoCalculateProgress Boolean            @default(true)
+  startDate             DateTime?
+  expectedEndDate       DateTime?
+  completedAt           DateTime?
+  createdById           String
+  createdAt             DateTime           @default(now())
+  updatedAt             DateTime           @updatedAt
+  deletedAt             DateTime?
+  company               Company            @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  client                Client             @relation(fields: [clientId], references: [id], onDelete: Cascade)
+  createdBy             User               @relation("CreatedProjects", fields: [createdById], references: [id])
+  milestones            ProjectMilestone[]
+  updates               ProjectUpdate[]
+  tasks                 Task[]
+
+  @@unique([companyId, code])
+  @@index([companyId, clientId])
+  @@index([companyId, status])
+  @@index([companyId, deletedAt])
+}
+
+model ProjectMilestone {
+  id          String    @id @default(uuid())
+  projectId   String
+  title       String
+  description String?
+  status      String    @default("TODO") // TODO | IN_PROGRESS | COMPLETED
+  sortOrder   Int       @default(0)
+  dueDate     DateTime?
+  completedAt DateTime?
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+  project     Project   @relation(fields: [projectId], references: [id], onDelete: Cascade)
+
+  @@index([projectId, sortOrder])
+}
+
+model ProjectUpdate {
+  id              String                    @id @default(uuid())
+  projectId       String
+  title           String
+  message         String
+  isClientVisible Boolean                   @default(true)
+  createdById     String
+  createdAt       DateTime                  @default(now())
+  project         Project                   @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  createdBy       User                      @relation("CreatedProjectUpdates", fields: [createdById], references: [id])
+  attachments     ProjectUpdateAttachment[]
+
+  @@index([projectId, createdAt])
+}
+
+model ProjectUpdateAttachment {
+  id              String        @id @default(uuid())
+  updateId        String
+  fileName        String
+  mimeType        String
+  fileSize        Int
+  filePath        String
+  storageProvider String        @default("LOCAL") // R2 | LOCAL
+  uploadedById    String?
+  createdAt       DateTime      @default(now())
+  update          ProjectUpdate @relation(fields: [updateId], references: [id], onDelete: Cascade)
+  uploadedBy      User?         @relation("UploadedProjectUpdateAttachments", fields: [uploadedById], references: [id], onDelete: SetNull)
+
+  @@index([updateId, createdAt])
 }

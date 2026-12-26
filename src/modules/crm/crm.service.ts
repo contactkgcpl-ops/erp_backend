@@ -5,6 +5,12 @@ import { generateDocumentNumber } from '../../services/documentSequence.service'
 import { OrderService } from '../orders/order.service';
 import ExcelJS from 'exceljs';
 
+function createHttpError(message: string, statusCode = 400) {
+  const err: any = new Error(message);
+  err.statusCode = statusCode;
+  return err;
+}
+
 export class CRMService {
   // ==========================================
   // 1. LEADS METRICS & VISIBILITY HELPERS
@@ -82,9 +88,18 @@ export class CRMService {
     };
   }
 
-  static async getAssignees(companyId: string) {
+  static async getAssignees(companyId: string, actor?: AuthenticatedUser) {
+    if (!actor || actor.roles.includes('SUPER_ADMIN')) {
+      return prisma.user.findMany({
+        where: { companyId, isActive: true },
+        select: { id: true, firstName: true, lastName: true, email: true },
+        orderBy: { firstName: 'asc' }
+      });
+    }
+    const descendants = await getDescendantUserIds(companyId, actor.id);
+    const allowedIds = [actor.id, ...descendants];
     return prisma.user.findMany({
-      where: { companyId, isActive: true },
+      where: { companyId, isActive: true, id: { in: allowedIds } },
       select: { id: true, firstName: true, lastName: true, email: true },
       orderBy: { firstName: 'asc' }
     });
@@ -316,7 +331,7 @@ export class CRMService {
       }
     });
 
-    if (!lead) throw new Error('Lead not found');
+    if (!lead) throw createHttpError('Lead not found', 404);
     await this.assertLeadAccess(lead, actor);
     return lead;
   }
@@ -328,9 +343,9 @@ export class CRMService {
     data: any,
     ignoreDuplicateWarning = false
   ) {
-    if (!data.companyName?.trim()) throw new Error('Company Name is required');
-    if (!data.contactPerson?.trim()) throw new Error('Contact Person Name is required');
-    if (!data.mobile?.trim()) throw new Error('Mobile Number is required');
+    if (!data.companyName?.trim()) throw createHttpError('Company Name is required', 400);
+    if (!data.contactPerson?.trim()) throw createHttpError('Contact Person Name is required', 400);
+    if (!data.mobile?.trim()) throw createHttpError('Mobile Number is required', 400);
 
     // Duplicate check
     if (!ignoreDuplicateWarning) {
@@ -352,11 +367,8 @@ export class CRMService {
       data: {
         companyId,
         leadNumber,
-        leadName: data.companyName.trim(),
         companyName: data.companyName.trim(),
-        industry: data.industry,
         website: data.website,
-        country: data.country || 'India',
         state: data.state || 'Maharashtra',
         city: data.city,
         address: data.address,
@@ -411,7 +423,7 @@ export class CRMService {
       where: { id },
       include: { assignedTo: true }
     });
-    if (!existing || existing.companyId !== companyId) throw new Error('Lead not found');
+    if (!existing || existing.companyId !== companyId) throw createHttpError('Lead not found', 404);
     await this.assertLeadAccess(existing, actor);
 
     const assigneeChanged = data.assignedToId !== undefined && data.assignedToId !== existing.assignedToId;
@@ -426,10 +438,7 @@ export class CRMService {
       where: { id },
       data: {
         companyName: data.companyName?.trim() || existing.companyName,
-        leadName: data.companyName?.trim() || existing.leadName,
-        industry: data.industry !== undefined ? data.industry : existing.industry,
         website: data.website !== undefined ? data.website : existing.website,
-        country: data.country !== undefined ? data.country : existing.country,
         state: data.state !== undefined ? data.state : existing.state,
         city: data.city !== undefined ? data.city : existing.city,
         address: data.address !== undefined ? data.address : existing.address,
@@ -492,17 +501,18 @@ export class CRMService {
     actor?: AuthenticatedUser
   ) {
     const existing = await prisma.lead.findUnique({ where: { id } });
-    if (!existing || existing.companyId !== companyId) throw new Error('Lead not found');
+    if (!existing || existing.companyId !== companyId) throw createHttpError('Lead not found', 404);
     await this.assertLeadAccess(existing, actor);
 
     if (payload.status === 'CONVERTED') {
-      throw new Error(
-        'Lead cannot be directly changed to CONVERTED status. Use the Convert to Order workflow.'
+      throw createHttpError(
+        'Lead cannot be directly changed to CONVERTED status. Use the Convert to Order workflow.',
+        400
       );
     }
 
     if (payload.status === 'LOST' && !payload.lostReason?.trim()) {
-      throw new Error('Lost Reason is required when marking a lead as Lost.');
+      throw createHttpError('Lost Reason is required when marking a lead as Lost.', 400);
     }
 
     const oldStatus = existing.status;
@@ -545,11 +555,11 @@ export class CRMService {
     actor?: AuthenticatedUser
   ) {
     const existing = await prisma.lead.findUnique({ where: { id } });
-    if (!existing || existing.companyId !== companyId) throw new Error('Lead not found');
+    if (!existing || existing.companyId !== companyId) throw createHttpError('Lead not found', 404);
     await this.assertLeadAccess(existing, actor);
 
     if (existing.status !== 'LOST') {
-      throw new Error('Only Lost leads can be reopened.');
+      throw createHttpError('Only Lost leads can be reopened.', 400);
     }
 
     const nextStatus = payload.newStatus || 'CONTACTED';
@@ -586,10 +596,10 @@ export class CRMService {
     note: string,
     actor?: AuthenticatedUser
   ) {
-    if (!note?.trim()) throw new Error('Note text is required');
+    if (!note?.trim()) throw createHttpError('Note text is required', 400);
 
     const existing = await prisma.lead.findUnique({ where: { id } });
-    if (!existing || existing.companyId !== companyId) throw new Error('Lead not found');
+    if (!existing || existing.companyId !== companyId) throw createHttpError('Lead not found', 404);
     await this.assertLeadAccess(existing, actor);
 
     // Create Activity
@@ -643,7 +653,7 @@ export class CRMService {
     });
 
     if (!lead || lead.companyId !== companyId) {
-      throw new Error('Lead not found');
+      throw createHttpError('Lead not found', 404);
     }
     await this.assertLeadAccess(lead, actor);
 
@@ -657,11 +667,11 @@ export class CRMService {
           customer: lead.customer
         };
       }
-      throw new Error(`Lead ${lead.leadNumber} is already converted.`);
+      throw createHttpError(`Lead ${lead.leadNumber} is already converted.`, 400);
     }
 
     if (lead.status === 'LOST') {
-      throw new Error('Cannot convert a Lost lead. Please reopen the lead first.');
+      throw createHttpError('Cannot convert a Lost lead. Please reopen the lead first.', 400);
     }
 
     // Prepare fallback line item if items are not explicitly passed
@@ -702,9 +712,10 @@ export class CRMService {
       {
         leadId: lead.id,
         quotationId: linkedPi?.quotationId || undefined,
+        assignedToId: lead.assignedToId || undefined,
         customerId: lead.customerId || undefined,
-        customerName: lead.companyName || lead.leadName,
-        contactPerson: lead.contactPerson || lead.leadName,
+        customerName: lead.companyName || 'Customer',
+        contactPerson: lead.contactPerson || lead.companyName || 'Contact',
         mobile: lead.mobile,
         whatsapp: lead.whatsapp || undefined,
         email: lead.email || undefined,
@@ -765,7 +776,8 @@ export class CRMService {
       search?: string;
       page?: number | string;
       limit?: number | string;
-    }
+    },
+    actor?: AuthenticatedUser
   ) {
     const page = Math.max(1, Number(query.page) || 1);
     const limit = Math.max(1, Math.min(100, Number(query.limit) || 20));
@@ -781,6 +793,10 @@ export class CRMService {
     const weekEnd = new Date(todayStart.getTime() + 7 * 24 * 60 * 60 * 1000);
 
     const where: any = { companyId };
+    const leadVisibility = await this.getLeadVisibilityFilter(companyId, actor);
+    if (leadVisibility) {
+      where.lead = leadVisibility;
+    }
 
     if (query.leadId) {
       where.leadId = query.leadId;
@@ -847,37 +863,42 @@ export class CRMService {
       ];
     }
 
+    const metricsBaseWhere: any = { companyId };
+    if (leadVisibility) {
+      metricsBaseWhere.lead = leadVisibility;
+    }
+
     // Metrics for follow-up dashboard
     const [todayCount, upcomingCount, pendingCount, completedCount, missedCount] = await Promise.all([
       prisma.leadFollowUp.count({
         where: {
-          companyId,
+          ...metricsBaseWhere,
           scheduledDate: { gte: todayStart, lte: todayEnd },
           status: { not: 'CANCELLED' }
         }
       }),
       prisma.leadFollowUp.count({
         where: {
-          companyId,
+          ...metricsBaseWhere,
           scheduledDate: { gt: todayEnd },
           status: { in: ['SCHEDULED', 'PENDING', 'RESCHEDULED'] }
         }
       }),
       prisma.leadFollowUp.count({
         where: {
-          companyId,
+          ...metricsBaseWhere,
           status: { in: ['SCHEDULED', 'PENDING', 'RESCHEDULED'] }
         }
       }),
       prisma.leadFollowUp.count({
         where: {
-          companyId,
+          ...metricsBaseWhere,
           status: 'COMPLETED'
         }
       }),
       prisma.leadFollowUp.count({
         where: {
-          companyId,
+          ...metricsBaseWhere,
           scheduledDate: { lt: todayStart },
           status: { in: ['SCHEDULED', 'PENDING', 'RESCHEDULED', 'MISSED'] }
         }
@@ -939,7 +960,7 @@ export class CRMService {
     };
   }
 
-  static async getFollowUpById(id: string, companyId?: string) {
+  static async getFollowUpById(id: string, companyId?: string, actor?: AuthenticatedUser) {
     const where: any = { id };
     if (companyId) where.companyId = companyId;
 
@@ -951,7 +972,8 @@ export class CRMService {
       }
     });
 
-    if (!followUp) throw new Error('Follow-up record not found');
+    if (!followUp) throw createHttpError('Follow-up record not found', 404);
+    if (followUp.lead) await this.assertLeadAccess(followUp.lead, actor);
     return followUp;
   }
 
@@ -968,19 +990,21 @@ export class CRMService {
       purpose?: string;
       notes?: string;
       reminderBefore?: string;
-    }
+    },
+    actor?: AuthenticatedUser
   ) {
-    if (!data.leadId) throw new Error('Lead ID is required');
-    if (!data.scheduledDate) throw new Error('Follow-up Date is required');
-    if (!data.scheduledTime) throw new Error('Follow-up Time is required');
+    if (!data.leadId) throw createHttpError('Lead ID is required', 400);
+    if (!data.scheduledDate) throw createHttpError('Follow-up Date is required', 400);
+    if (!data.scheduledTime) throw createHttpError('Follow-up Time is required', 400);
 
     const lead = await prisma.lead.findUnique({
       where: { id: data.leadId }
     });
-    if (!lead || lead.companyId !== companyId) throw new Error('Lead not found');
+    if (!lead || lead.companyId !== companyId) throw createHttpError('Lead not found', 404);
+    await this.assertLeadAccess(lead, actor);
 
     if (lead.status === 'CONVERTED' || lead.status === 'LOST') {
-      throw new Error(`Cannot schedule follow-up for a lead with status ${lead.status}`);
+      throw createHttpError(`Cannot schedule follow-up for a lead with status ${lead.status}`, 400);
     }
 
     const followUpNumber = await generateDocumentNumber(companyId, 'FOLLOW_UP', 'FU');
@@ -1047,17 +1071,19 @@ export class CRMService {
         reminderBefore?: string;
         assignedToId?: string;
       };
-    }
+    },
+    actor?: AuthenticatedUser
   ) {
     if (!data.discussionSummary?.trim()) {
-      throw new Error('Discussion Summary is required to complete follow-up');
+      throw createHttpError('Discussion Summary is required to complete follow-up', 400);
     }
 
     const followUp = await prisma.leadFollowUp.findUnique({
       where: { id },
       include: { lead: true }
     });
-    if (!followUp || followUp.companyId !== companyId) throw new Error('Follow-up record not found');
+    if (!followUp || followUp.companyId !== companyId) throw createHttpError('Follow-up record not found', 404);
+    if (followUp.lead) await this.assertLeadAccess(followUp.lead, actor);
 
     const leadId = followUp.leadId;
 
@@ -1131,16 +1157,18 @@ export class CRMService {
       newScheduledDate: string | Date;
       newScheduledTime: string;
       rescheduleReason?: string;
-    }
+    },
+    actor?: AuthenticatedUser
   ) {
-    if (!data.newScheduledDate) throw new Error('New Follow-up Date is required');
-    if (!data.newScheduledTime) throw new Error('New Follow-up Time is required');
+    if (!data.newScheduledDate) throw createHttpError('New Follow-up Date is required', 400);
+    if (!data.newScheduledTime) throw createHttpError('New Follow-up Time is required', 400);
 
     const followUp = await prisma.leadFollowUp.findUnique({
       where: { id },
       include: { lead: true }
     });
-    if (!followUp || followUp.companyId !== companyId) throw new Error('Follow-up record not found');
+    if (!followUp || followUp.companyId !== companyId) throw createHttpError('Follow-up record not found', 404);
+    if (followUp.lead) await this.assertLeadAccess(followUp.lead, actor);
 
     const oldDateStr = `${new Date(followUp.scheduledDate).toLocaleDateString('en-IN')} ${followUp.scheduledTime}`;
     const newDateObj = new Date(data.newScheduledDate);
@@ -1187,13 +1215,15 @@ export class CRMService {
     companyId: string,
     userId: string,
     userName: string,
-    cancelReason?: string
+    cancelReason?: string,
+    actor?: AuthenticatedUser
   ) {
     const followUp = await prisma.leadFollowUp.findUnique({
       where: { id },
       include: { lead: true }
     });
-    if (!followUp || followUp.companyId !== companyId) throw new Error('Follow-up record not found');
+    if (!followUp || followUp.companyId !== companyId) throw createHttpError('Follow-up record not found', 404);
+    if (followUp.lead) await this.assertLeadAccess(followUp.lead, actor);
 
     const updated = await prisma.leadFollowUp.update({
       where: { id },
@@ -1288,7 +1318,7 @@ export class CRMService {
     leads.forEach((l) => {
       worksheet.addRow({
         leadNumber: l.leadNumber,
-        companyName: l.companyName || l.leadName,
+        companyName: l.companyName || '-',
         contactPerson: l.contactPerson,
         mobile: l.mobile,
         email: l.email || '-',
@@ -1331,138 +1361,6 @@ export class CRMService {
     return prisma.customer.findMany({
       where,
       orderBy: { name: 'asc' }
-    });
-  }
-
-  static async createCustomer(companyId: string, data: any) {
-    const customerCode = data.customerCode || (await generateDocumentNumber(companyId, 'CUSTOMER', 'CUST'));
-
-    return prisma.customer.create({
-      data: {
-        companyId,
-        customerCode,
-        name: data.name,
-        contactPerson: data.contactPerson,
-        gstin: data.gstin,
-        pan: data.pan,
-        email: data.email,
-        phone: data.phone,
-        billingAddress: data.billingAddress,
-        shippingAddress: data.shippingAddress || data.billingAddress,
-        city: data.city,
-        state: data.state || 'Maharashtra',
-        pincode: data.pincode,
-        paymentTerms: data.paymentTerms || 'NET_30',
-        creditLimit: data.creditLimit ? Number(data.creditLimit) : 0,
-        category: data.category || 'WHOLESALE'
-      }
-    });
-  }
-
-  static async getCustomerById(id: string) {
-    const customer = await prisma.customer.findUnique({
-      where: { id },
-      include: {
-        quotations: { orderBy: { createdAt: 'desc' }, take: 5 },
-        salesOrders: { orderBy: { createdAt: 'desc' }, take: 5 },
-        salesInvoices: { orderBy: { createdAt: 'desc' }, take: 5 },
-        payments: { orderBy: { createdAt: 'desc' }, take: 5 },
-        leads: { orderBy: { createdAt: 'desc' }, take: 5 }
-      }
-    });
-    if (!customer) throw new Error('Customer not found');
-    return customer;
-  }
-
-  static async updateCustomer(id: string, companyId: string, data: any) {
-    return prisma.customer.update({
-      where: { id },
-      data: {
-        name: data.name,
-        contactPerson: data.contactPerson,
-        gstin: data.gstin,
-        pan: data.pan,
-        email: data.email,
-        phone: data.phone,
-        billingAddress: data.billingAddress,
-        shippingAddress: data.shippingAddress,
-        city: data.city,
-        state: data.state,
-        pincode: data.pincode,
-        paymentTerms: data.paymentTerms,
-        creditLimit: data.creditLimit ? Number(data.creditLimit) : undefined,
-        category: data.category
-      }
-    });
-  }
-
-  static async getQuotations(companyId: string) {
-    return prisma.quotation.findMany({
-      where: { companyId },
-      include: {
-        customer: { select: { id: true, name: true, phone: true } },
-        lead: { select: { id: true, leadName: true, leadNumber: true } },
-        items: { include: { item: true } }
-      },
-      orderBy: { createdAt: 'desc' }
-    });
-  }
-
-  static async createQuotation(companyId: string, userId: string, data: any) {
-    const quotationNumber = await generateDocumentNumber(companyId, 'QUOTATION', 'QTN');
-
-    let subTotal = 0;
-    let totalTax = 0;
-    const itemsData = (data.items || []).map((i: any) => {
-      const qty = Number(i.quantity);
-      const rate = Number(i.unitRate);
-      const taxRate = Number(i.taxRate || 18);
-      const lineTotal = qty * rate;
-      const lineTax = (lineTotal * taxRate) / 100;
-      subTotal += lineTotal;
-      totalTax += lineTax;
-      return {
-        itemId: i.itemId || null,
-        productName: i.productName || i.description || 'Quoted Item',
-        productCode: i.productCode || null,
-        description: i.description || null,
-        quantity: qty,
-        unit: i.unit || 'KG',
-        unitRate: rate,
-        taxableAmount: lineTotal,
-        taxRate,
-        taxAmount: lineTax,
-        totalAmount: lineTotal + lineTax
-      };
-    });
-
-    const discount = Number(data.discountAmount || 0);
-    const grandTotal = subTotal + totalTax - discount;
-
-    return prisma.quotation.create({
-      data: {
-        companyId,
-        quotationNumber,
-        customerId: data.customerId || null,
-        leadId: data.leadId || null,
-        validUntil: data.validUntil ? new Date(data.validUntil) : new Date(Date.now() + 30 * 86400000),
-        subTotal,
-        discountAmount: discount,
-        taxAmount: totalTax,
-        totalAmount: grandTotal,
-        termsAndConditions: data.termsAndConditions,
-        notes: data.notes,
-        createdBy: userId,
-        items: { create: itemsData }
-      },
-      include: { items: true, customer: true, lead: true }
-    });
-  }
-
-  static async updateQuotationStatus(id: string, status: string) {
-    return prisma.quotation.update({
-      where: { id },
-      data: { status }
     });
   }
 }

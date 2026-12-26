@@ -11,6 +11,9 @@ export interface AuthenticatedUser {
   companyId: string;
   branchId?: string | null;
   sessionId?: string | null;
+  userType: 'STAFF' | 'CLIENT';
+  clientId?: string | null;
+  mustChangePassword?: boolean;
   roles: string[];
   permissions: string[]; // e.g. ["CRM:CREATE", "SALES:VIEW", "*"]
 }
@@ -42,6 +45,9 @@ export async function authenticateToken(
     const user = await prisma.user.findUnique({
       where: { id: decoded.userId },
       include: {
+        clientProfile: {
+          select: { id: true, isActive: true, deletedAt: true }
+        },
         userRoles: {
           include: {
             role: {
@@ -91,6 +97,14 @@ export async function authenticateToken(
       }
     }
 
+    const isClientAccount = user.userType === 'CLIENT' || roles.includes('CLIENT');
+    if (isClientAccount && (!user.clientProfile || !user.clientProfile.isActive || user.clientProfile.deletedAt)) {
+      return res.status(401).json({
+        success: false,
+        message: 'Client portal account is inactive or unavailable'
+      });
+    }
+
     req.user = {
       id: user.id,
       email: user.email,
@@ -99,6 +113,9 @@ export async function authenticateToken(
       companyId: user.companyId,
       branchId: user.branchId,
       sessionId: decoded.sessionId || null,
+      userType: isClientAccount ? 'CLIENT' : 'STAFF',
+      clientId: isClientAccount ? (user.clientProfile?.id || null) : null,
+      mustChangePassword: Boolean(user.mustChangePassword),
       roles,
       permissions: Array.from(permissionsSet)
     };

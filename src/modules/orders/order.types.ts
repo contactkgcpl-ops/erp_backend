@@ -1,6 +1,4 @@
 export interface OrderItemInput {
-  productId?: string;
-  variantId?: string;
   itemId?: string;
   productCodeSnapshot?: string;
   productNameSnapshot: string;
@@ -14,7 +12,6 @@ export interface OrderItemInput {
   taxableAmount?: number;
   taxAmount?: number;
   totalAmount?: number;
-  remarks?: string;
 }
 
 export interface CreateOrderInput {
@@ -59,7 +56,6 @@ export interface CreateOrderInput {
   priority?: 'LOW' | 'MEDIUM' | 'HIGH';
   assignedToId?: string;
   internalRemarks?: string;
-  customerRemarks?: string;
 
   // Additional charges
   overallDiscount?: number;

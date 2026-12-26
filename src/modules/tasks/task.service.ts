@@ -1,10 +1,22 @@
 import { prisma } from '../../config/db';
 import { AuthenticatedUser } from '../../middleware/auth.middleware';
+import { isClientUser } from '../../middleware/rbac.middleware';
 import { generateDocumentNumber } from '../../services/documentSequence.service';
 import { getDescendantUserIds, getVisibleUserIds } from '../../services/hierarchy.service';
+import {
+  AttachmentInput,
+  cleanupStoredFiles,
+  parseBooleanField,
+  prepareAttachmentFiles,
+  taskAttachmentMetaSelect,
+  uploadPreparedFiles
+} from '../../utils/attachment';
+import { StorageService } from '../../services/storage.service';
+import { notifyUserSafe } from '../projects/project.service';
 
 export const TASK_STATUSES = ['TODO', 'IN_PROGRESS', 'ON_HOLD', 'COMPLETED', 'CANCELLED'] as const;
 export const TASK_PRIORITIES = ['LOW', 'MEDIUM', 'HIGH', 'URGENT'] as const;
+export const TASK_SOURCES = ['INTERNAL', 'CLIENT'] as const;
 const OVERDUE_EXCLUDED_STATUSES = ['COMPLETED', 'CANCELLED'];
 
 const taskUserSelect = {
@@ -19,7 +31,23 @@ const timelineUserSelect = {
   id: true,
   firstName: true,
   lastName: true,
+  email: true,
+  userType: true
+};
+
+const taskClientSelect = {
+  id: true,
+  userId: true,
+  companyName: true,
+  contactName: true,
   email: true
+};
+
+const taskProjectSelect = {
+  id: true,
+  code: true,
+  name: true,
+  status: true
 };
 
 function buildError(message: string, statusCode: number, field?: string) {
@@ -90,10 +118,20 @@ function parseDateFilter(query: { date?: string; fromDate?: string; toDate?: str
 }
 
 function formatTaskPermissions(
-  task: { createdById: string; assignedToId: string | null },
+  task: { createdById: string; assignedToId: string | null; status: string },
   actor: AuthenticatedUser,
   subUserIds: string[]
 ) {
+  if (isClientUser(actor)) {
+    const canModifyOwnTodo = task.createdById === actor.id && task.status === 'TODO';
+    return {
+      canEdit: canModifyOwnTodo,
+      canChangeStatus: false,
+      canCancel: canModifyOwnTodo,
+      canDelete: false
+    };
+  }
+
   const isSuperAdmin = actor.roles.includes('SUPER_ADMIN');
   const isCreator = task.createdById === actor.id;
   const isAssignee = task.assignedToId === actor.id;
@@ -106,12 +144,15 @@ function formatTaskPermissions(
   return {
     canEdit,
     canChangeStatus: canEdit,
+    canCancel: canEdit,
     canDelete: isSuperAdmin || isCreator || isManaged
   };
 }
 
 function formatTaskRecord(task: any, actor: AuthenticatedUser, subUserIds: string[]) {
   const flags = formatTaskPermissions(task, actor, subUserIds);
+  const clientCaller = isClientUser(actor);
+
   const formatted: any = {
     ...task,
     taskDate: task.taskDate instanceof Date ? task.taskDate.toISOString() : task.taskDate,
@@ -121,7 +162,11 @@ function formatTaskRecord(task: any, actor: AuthenticatedUser, subUserIds: strin
   };
 
   if (Array.isArray(task.comments)) {
-    formatted.activities = task.comments;
+    const visibleComments = clientCaller
+      ? task.comments.filter((c: any) => !c.isInternal)
+      : task.comments;
+    formatted.comments = visibleComments;
+    formatted.activities = visibleComments;
   }
 
   return formatted;
@@ -132,10 +177,39 @@ export class TaskService {
    * Returns active users the logged-in actor is permitted to assign tasks to or filter by.
    */
   static async getAssignees(actor: AuthenticatedUser) {
+    if (isClientUser(actor)) {
+      const admins = await prisma.user.findMany({
+        where: {
+          companyId: actor.companyId,
+          isActive: true,
+          userType: 'STAFF',
+          userRoles: {
+            some: {
+              role: { code: 'SUPER_ADMIN' }
+            }
+          }
+        },
+        select: {
+          id: true,
+          firstName: true,
+          lastName: true,
+          email: true,
+          isActive: true
+        },
+        orderBy: [{ firstName: 'asc' }, { lastName: 'asc' }]
+      });
+
+      return admins.map((u) => ({
+        ...u,
+        roles: ['SUPER_ADMIN']
+      }));
+    }
+
     const isSuperAdmin = actor.roles.includes('SUPER_ADMIN');
     let where: any = {
       companyId: actor.companyId,
-      isActive: true
+      isActive: true,
+      userType: 'STAFF'
     };
 
     if (!isSuperAdmin) {
@@ -160,6 +234,19 @@ export class TaskService {
     actor: AuthenticatedUser,
     options: { scope?: string; userId?: string; subUserId?: string }
   ) {
+    if (isClientUser(actor)) {
+      if (options.scope === 'team' || !actor.clientId) {
+        return { empty: true, scopeWhere: {} };
+      }
+      return {
+        empty: false,
+        scopeWhere: {
+          clientId: actor.clientId,
+          isClientVisible: true
+        }
+      };
+    }
+
     const visibleUserIds = await getVisibleUserIds(actor);
     const requestedUser = options.subUserId || options.userId;
 
@@ -218,13 +305,29 @@ export class TaskService {
   }
 
   private static async assertTaskAccess(actor: AuthenticatedUser, taskId: string) {
+    const clientCaller = isClientUser(actor);
     const task = await prisma.task.findFirst({
       where: { id: taskId, companyId: actor.companyId },
       include: {
         createdBy: { select: taskUserSelect },
         assignedTo: { select: taskUserSelect },
+        client: { select: taskClientSelect },
+        project: { select: taskProjectSelect },
+        attachments: {
+          ...(clientCaller
+            ? { where: { OR: [{ commentId: null }, { comment: { isInternal: false } }] } }
+            : {}),
+          select: taskAttachmentMetaSelect,
+          orderBy: { createdAt: 'asc' }
+        },
         comments: {
-          include: { user: { select: timelineUserSelect } },
+          include: {
+            user: { select: timelineUserSelect },
+            attachments: {
+              select: taskAttachmentMetaSelect,
+              orderBy: { createdAt: 'asc' }
+            }
+          },
           orderBy: { createdAt: 'desc' }
         }
       }
@@ -232,6 +335,13 @@ export class TaskService {
 
     if (!task) {
       throw buildError('Task not found.', 404);
+    }
+
+    if (isClientUser(actor)) {
+      if (!actor.clientId || task.clientId !== actor.clientId || !task.isClientVisible) {
+        throw buildError('Forbidden: You do not have permission to access this task.', 403);
+      }
+      return task;
     }
 
     const visibleUserIds = await getVisibleUserIds(actor);
@@ -247,7 +357,7 @@ export class TaskService {
   }
 
   /**
-   * Lists tasks scoped to the logged-in user and all reporting sub-users.
+   * Lists tasks scoped to the logged-in user and all reporting sub-users (or client portal user's own client tasks).
    */
   static async getTasks(
     actor: AuthenticatedUser,
@@ -255,6 +365,9 @@ export class TaskService {
       scope?: string;
       userId?: string;
       subUserId?: string;
+      clientId?: string;
+      projectId?: string;
+      source?: string;
       status?: string;
       priority?: string;
       overdue?: string | boolean;
@@ -282,6 +395,14 @@ export class TaskService {
     if (Object.keys(scopeWhere).length > 0) andClauses.push(scopeWhere);
     if (query.status) andClauses.push({ status: query.status.toUpperCase() });
     if (query.priority) andClauses.push({ priority: query.priority.toUpperCase() });
+    if (query.projectId?.trim()) andClauses.push({ projectId: query.projectId.trim() });
+
+    if (!isClientUser(actor)) {
+      if (query.clientId?.trim()) andClauses.push({ clientId: query.clientId.trim() });
+      if (query.source && TASK_SOURCES.includes(query.source.toUpperCase() as any)) {
+        andClauses.push({ source: query.source.toUpperCase() });
+      }
+    }
 
     const isOverdueFilter = query.overdue === 'true' || query.overdue === true;
     if (isOverdueFilter) {
@@ -309,6 +430,7 @@ export class TaskService {
 
     const where = { AND: andClauses };
 
+    const clientCaller = isClientUser(actor);
     const [total, rawItems, subUserIds] = await Promise.all([
       prisma.task.count({ where }),
       prisma.task.findMany({
@@ -316,13 +438,22 @@ export class TaskService {
         include: {
           createdBy: { select: taskUserSelect },
           assignedTo: { select: taskUserSelect },
-          _count: { select: { comments: true } }
+          client: { select: taskClientSelect },
+          project: { select: taskProjectSelect },
+          _count: {
+            select: {
+              comments: clientCaller ? { where: { isInternal: false } } : true,
+              attachments: clientCaller
+                ? { where: { OR: [{ commentId: null }, { comment: { isInternal: false } }] } }
+                : true
+            }
+          }
         },
         orderBy: [{ taskDate: 'desc' }, { createdAt: 'desc' }],
         skip,
         take: limit
       }),
-      getDescendantUserIds(actor.companyId, actor.id)
+      clientCaller ? Promise.resolve([]) : getDescendantUserIds(actor.companyId, actor.id)
     ]);
 
     return {
@@ -340,6 +471,44 @@ export class TaskService {
    * Returns summary metrics aligned 1:1 with getTasks visibility and overdue rules.
    */
   static async getTaskSummary(actor: AuthenticatedUser) {
+    if (isClientUser(actor)) {
+      const where: any = {
+        companyId: actor.companyId,
+        clientId: actor.clientId || '__none__',
+        isClientVisible: true
+      };
+      const tasks = await prisma.task.findMany({
+        where,
+        select: { id: true, status: true, dueDate: true }
+      });
+
+      const now = new Date();
+      const byStatus: Record<string, number> = {
+        TODO: 0,
+        IN_PROGRESS: 0,
+        ON_HOLD: 0,
+        COMPLETED: 0,
+        CANCELLED: 0
+      };
+      let overdue = 0;
+
+      for (const t of tasks) {
+        byStatus[t.status] = (byStatus[t.status] || 0) + 1;
+        if (t.dueDate && t.dueDate < now && !OVERDUE_EXCLUDED_STATUSES.includes(t.status)) {
+          overdue += 1;
+        }
+      }
+
+      return {
+        totalVisible: tasks.length,
+        myTasks: tasks.length,
+        subUserTasks: 0,
+        subUsersCount: 0,
+        overdue,
+        byStatus
+      };
+    }
+
     const visibleUserIds = await getVisibleUserIds(actor);
     const subUserIds = await getDescendantUserIds(actor.companyId, actor.id);
     const isSuperAdmin = actor.roles.includes('SUPER_ADMIN');
@@ -420,22 +589,168 @@ export class TaskService {
       taskDate?: string;
       dueDate?: string | null;
       assignedToId?: string | null;
+      clientId?: string | null;
+      projectId?: string | null;
+      isClientVisible?: boolean | string;
       remarks?: string | null;
-    }
+      attachments?: AttachmentInput[];
+    },
+    files?: Express.Multer.File[]
   ) {
     const title = data.title?.trim();
     if (!title) {
       throw buildError('Task title is required.', 400, 'title');
     }
 
-    const status = (data.status || 'TODO').toUpperCase();
-    if (!TASK_STATUSES.includes(status as any)) {
-      throw buildError(`Invalid status. Allowed values: ${TASK_STATUSES.join(', ')}`, 400, 'status');
-    }
-
     const priority = (data.priority || 'MEDIUM').toUpperCase();
     if (!TASK_PRIORITIES.includes(priority as any)) {
       throw buildError(`Invalid priority. Allowed values: ${TASK_PRIORITIES.join(', ')}`, 400, 'priority');
+    }
+
+    const preparedFiles = prepareAttachmentFiles(files, data.attachments);
+
+    if (isClientUser(actor)) {
+      if (!actor.clientId) {
+        throw buildError('Forbidden: Client profile not found.', 403);
+      }
+
+      let superAdminAssigneeId = data.assignedToId?.trim() || '';
+      if (!superAdminAssigneeId) {
+        const firstAdmin = await prisma.user.findFirst({
+          where: {
+            companyId: actor.companyId,
+            isActive: true,
+            userType: 'STAFF',
+            userRoles: { some: { role: { code: 'SUPER_ADMIN' } } }
+          },
+          select: { id: true }
+        });
+        if (!firstAdmin) {
+          throw buildError('No active Super Admin found to assign this task.', 400, 'assignedToId');
+        }
+        superAdminAssigneeId = firstAdmin.id;
+      } else {
+        const adminAssignee = await prisma.user.findFirst({
+          where: {
+            id: superAdminAssigneeId,
+            companyId: actor.companyId,
+            isActive: true,
+            userType: 'STAFF',
+            userRoles: { some: { role: { code: 'SUPER_ADMIN' } } }
+          },
+          select: { id: true }
+        });
+        if (!adminAssignee) {
+          throw buildError(
+            'Forbidden: Clients can only assign tasks to an active Super Admin.',
+            403,
+            'assignedToId'
+          );
+        }
+      }
+
+      let validatedProjectId: string | null = null;
+      if (data.projectId?.trim()) {
+        const project = await prisma.project.findFirst({
+          where: { id: data.projectId.trim(), companyId: actor.companyId, deletedAt: null },
+          select: { id: true, clientId: true }
+        });
+        if (!project || project.clientId !== actor.clientId) {
+          throw buildError('Forbidden: Selected project does not belong to your account.', 403, 'projectId');
+        }
+        validatedProjectId = project.id;
+      }
+
+      const taskNumber = await generateDocumentNumber(actor.companyId, 'TASK', 'TSK');
+      const taskDate = normalizeTaskDateToUtcMidnight(data.taskDate);
+      const dueDate = normalizeOptionalDueDate(data.dueDate) ?? null;
+      const uploadedFiles = await uploadPreparedFiles(
+        `tasks/${actor.companyId}/${taskNumber}`,
+        preparedFiles
+      );
+
+      let created;
+      try {
+        created = await prisma.task.create({
+          data: {
+            companyId: actor.companyId,
+            taskNumber,
+            title,
+            description: normalizeOptionalText(data.description) ?? null,
+            status: 'TODO',
+            priority,
+            taskDate,
+            dueDate,
+            createdById: actor.id,
+            assignedToId: superAdminAssigneeId,
+            clientId: actor.clientId,
+            projectId: validatedProjectId,
+            source: 'CLIENT',
+            isClientVisible: true,
+            remarks: normalizeOptionalText(data.remarks) ?? null,
+            ...(uploadedFiles.length > 0
+              ? {
+                  attachments: {
+                    create: uploadedFiles.map((a) => ({
+                      fileName: a.fileName,
+                      mimeType: a.mimeType,
+                      fileSize: a.fileSize,
+                      filePath: a.filePath,
+                      storageProvider: a.storageProvider,
+                      uploadedById: actor.id
+                    }))
+                  }
+                }
+              : {}),
+            comments: {
+              create: {
+                userId: actor.id,
+                action: 'CREATED',
+                newStatus: 'TODO',
+                isInternal: false,
+                comment: 'Client submitted task request to Super Admin.'
+              }
+            }
+          },
+          include: {
+            createdBy: { select: taskUserSelect },
+            assignedTo: { select: taskUserSelect },
+            client: { select: taskClientSelect },
+            project: { select: taskProjectSelect },
+            attachments: {
+              select: taskAttachmentMetaSelect,
+              orderBy: { createdAt: 'asc' }
+            },
+            comments: {
+              include: {
+                user: { select: timelineUserSelect },
+                attachments: { select: taskAttachmentMetaSelect, orderBy: { createdAt: 'asc' } }
+              },
+              orderBy: { createdAt: 'desc' }
+            }
+          }
+        });
+      } catch (err) {
+        await cleanupStoredFiles(uploadedFiles);
+        throw err;
+      }
+
+      await notifyUserSafe({
+        companyId: actor.companyId,
+        userId: superAdminAssigneeId,
+        title: `New Client Task: ${created.taskNumber}`,
+        message: `${created.client?.companyName || 'Client'} created "${created.title}" (${created.priority}).`,
+        type: 'CLIENT_TASK',
+        link: `/tasks/${created.id}`
+      });
+
+      return formatTaskRecord(created, actor, []);
+    }
+
+    // Internal STAFF / SUPER_ADMIN task creation
+    const status = (data.status || 'TODO').toUpperCase();
+    if (!TASK_STATUSES.includes(status as any)) {
+      throw buildError(`Invalid status. Allowed values: ${TASK_STATUSES.join(', ')}`, 400, 'status');
     }
 
     const visibleUserIds = await getVisibleUserIds(actor);
@@ -457,7 +772,7 @@ export class TaskService {
         throw buildError('Forbidden: You can only assign tasks to yourself or your sub-users.', 403, 'assignedToId');
       }
       const assignee = await prisma.user.findFirst({
-        where: { id: targetUserId, companyId: actor.companyId, isActive: true },
+        where: { id: targetUserId, companyId: actor.companyId, isActive: true, userType: 'STAFF' },
         select: { id: true }
       });
       if (!assignee) {
@@ -465,42 +780,118 @@ export class TaskService {
       }
     }
 
+    let resolvedProjectId: string | null = null;
+    let resolvedClientId: string | null = data.clientId?.trim() || null;
+
+    if (data.projectId?.trim()) {
+      const project = await prisma.project.findFirst({
+        where: { id: data.projectId.trim(), companyId: actor.companyId, deletedAt: null },
+        select: { id: true, clientId: true }
+      });
+      if (!project) {
+        throw buildError('Project not found in this company.', 404, 'projectId');
+      }
+      resolvedProjectId = project.id;
+      resolvedClientId = project.clientId;
+    } else if (resolvedClientId) {
+      const client = await prisma.client.findFirst({
+        where: { id: resolvedClientId, companyId: actor.companyId, deletedAt: null },
+        select: { id: true }
+      });
+      if (!client) {
+        throw buildError('Client not found in this company.', 404, 'clientId');
+      }
+    }
+
+    const isClientVisible = Boolean(
+      parseBooleanField(data.isClientVisible, false) && resolvedClientId
+    );
+
     const taskNumber = await generateDocumentNumber(actor.companyId, 'TASK', 'TSK');
     const taskDate = normalizeTaskDateToUtcMidnight(data.taskDate);
     const dueDate = normalizeOptionalDueDate(data.dueDate) ?? null;
+    const uploadedFiles = await uploadPreparedFiles(
+      `tasks/${actor.companyId}/${taskNumber}`,
+      preparedFiles
+    );
 
-    const created = await prisma.task.create({
-      data: {
-        companyId: actor.companyId,
-        taskNumber,
-        title,
-        description: normalizeOptionalText(data.description) ?? null,
-        status,
-        priority,
-        taskDate,
-        dueDate,
-        completedAt: status === 'COMPLETED' ? new Date() : null,
-        createdById: actor.id,
-        assignedToId: targetUserId,
-        remarks: normalizeOptionalText(data.remarks) ?? null,
-        comments: {
-          create: {
-            userId: actor.id,
-            action: 'CREATED',
-            newStatus: status,
-            comment: `Task created${targetUserId && targetUserId !== actor.id ? ' and assigned' : ''}.`
+    let created;
+    try {
+      created = await prisma.task.create({
+        data: {
+          companyId: actor.companyId,
+          taskNumber,
+          title,
+          description: normalizeOptionalText(data.description) ?? null,
+          status,
+          priority,
+          taskDate,
+          dueDate,
+          completedAt: status === 'COMPLETED' ? new Date() : null,
+          createdById: actor.id,
+          assignedToId: targetUserId,
+          clientId: resolvedClientId,
+          projectId: resolvedProjectId,
+          source: 'INTERNAL',
+          isClientVisible,
+          remarks: normalizeOptionalText(data.remarks) ?? null,
+          ...(uploadedFiles.length > 0
+            ? {
+                attachments: {
+                  create: uploadedFiles.map((a) => ({
+                    fileName: a.fileName,
+                    mimeType: a.mimeType,
+                    fileSize: a.fileSize,
+                    filePath: a.filePath,
+                    storageProvider: a.storageProvider,
+                    uploadedById: actor.id
+                  }))
+                }
+              }
+            : {}),
+          comments: {
+            create: {
+              userId: actor.id,
+              action: 'CREATED',
+              newStatus: status,
+              isInternal: !isClientVisible,
+              comment: `Task created${targetUserId && targetUserId !== actor.id ? ' and assigned' : ''}.`
+            }
+          }
+        },
+        include: {
+          createdBy: { select: taskUserSelect },
+          assignedTo: { select: taskUserSelect },
+          client: { select: taskClientSelect },
+          project: { select: taskProjectSelect },
+          attachments: {
+            select: taskAttachmentMetaSelect,
+            orderBy: { createdAt: 'asc' }
+          },
+          comments: {
+            include: {
+              user: { select: timelineUserSelect },
+              attachments: { select: taskAttachmentMetaSelect, orderBy: { createdAt: 'asc' } }
+            },
+            orderBy: { createdAt: 'desc' }
           }
         }
-      },
-      include: {
-        createdBy: { select: taskUserSelect },
-        assignedTo: { select: taskUserSelect },
-        comments: {
-          include: { user: { select: timelineUserSelect } },
-          orderBy: { createdAt: 'desc' }
-        }
-      }
-    });
+      });
+    } catch (err) {
+      await cleanupStoredFiles(uploadedFiles);
+      throw err;
+    }
+
+    if (isClientVisible && created.client?.userId) {
+      await notifyUserSafe({
+        companyId: actor.companyId,
+        userId: created.client.userId,
+        title: `Project Task Added: ${created.taskNumber}`,
+        message: `${created.title}`,
+        type: 'PROJECT_TASK',
+        link: `/tasks/${created.id}`
+      });
+    }
 
     return formatTaskRecord(created, actor, subUserIds);
   }
@@ -508,7 +899,7 @@ export class TaskService {
   static async getTaskById(actor: AuthenticatedUser, taskId: string) {
     const [task, subUserIds] = await Promise.all([
       this.assertTaskAccess(actor, taskId),
-      getDescendantUserIds(actor.companyId, actor.id)
+      isClientUser(actor) ? Promise.resolve([]) : getDescendantUserIds(actor.companyId, actor.id)
     ]);
     return formatTaskRecord(task, actor, subUserIds);
   }
@@ -527,9 +918,124 @@ export class TaskService {
       taskDate?: string;
       dueDate?: string | null;
       assignedToId?: string | null;
+      clientId?: string | null;
+      projectId?: string | null;
+      isClientVisible?: boolean | string;
       remarks?: string | null;
-    }
+      attachments?: AttachmentInput[];
+    },
+    files?: Express.Multer.File[]
   ) {
+    const preparedFiles = prepareAttachmentFiles(files, data.attachments);
+
+    if (isClientUser(actor)) {
+      const existing = await this.assertTaskAccess(actor, taskId);
+      if (existing.createdById !== actor.id || existing.status !== 'TODO') {
+        throw buildError(
+          'Forbidden: Clients can only edit or cancel their own TODO tasks before processing starts.',
+          403
+        );
+      }
+
+      const nextStatus = data.status ? data.status.toUpperCase() : existing.status;
+      if (nextStatus !== 'TODO' && nextStatus !== 'CANCELLED') {
+        throw buildError(
+          'Forbidden: Only Super Admin can move tasks to IN_PROGRESS, ON_HOLD, or COMPLETED.',
+          403,
+          'status'
+        );
+      }
+
+      const nextPriority = data.priority ? data.priority.toUpperCase() : existing.priority;
+      if (!TASK_PRIORITIES.includes(nextPriority as any)) {
+        throw buildError(`Invalid priority. Allowed values: ${TASK_PRIORITIES.join(', ')}`, 400, 'priority');
+      }
+
+      const nextTitle = data.title !== undefined ? data.title.trim() : existing.title;
+      if (!nextTitle) throw buildError('Task title cannot be empty.', 400, 'title');
+
+      if (data.assignedToId && data.assignedToId.trim() !== existing.assignedToId) {
+        const adminAssignee = await prisma.user.findFirst({
+          where: {
+            id: data.assignedToId.trim(),
+            companyId: actor.companyId,
+            isActive: true,
+            userType: 'STAFF',
+            userRoles: { some: { role: { code: 'SUPER_ADMIN' } } }
+          },
+          select: { id: true }
+        });
+        if (!adminAssignee) {
+          throw buildError('Forbidden: Clients can only assign tasks to a Super Admin.', 403, 'assignedToId');
+        }
+      }
+
+      const nextDescription = normalizeOptionalText(data.description);
+      const nextDueDate = normalizeOptionalDueDate(data.dueDate);
+      const statusChanged = nextStatus !== existing.status;
+      const uploadedFiles = await uploadPreparedFiles(
+        `tasks/${actor.companyId}/${existing.taskNumber}`,
+        preparedFiles
+      );
+
+      let updated;
+      try {
+        updated = await prisma.task.update({
+          where: { id: taskId },
+          data: {
+            title: nextTitle,
+            description: nextDescription !== undefined ? nextDescription : existing.description,
+            priority: nextPriority,
+            status: nextStatus,
+            dueDate: nextDueDate !== undefined ? nextDueDate : existing.dueDate,
+            assignedToId: data.assignedToId?.trim() || existing.assignedToId,
+            ...(uploadedFiles.length > 0
+              ? {
+                  attachments: {
+                    create: uploadedFiles.map((a) => ({
+                      fileName: a.fileName,
+                      mimeType: a.mimeType,
+                      fileSize: a.fileSize,
+                      filePath: a.filePath,
+                      storageProvider: a.storageProvider,
+                      uploadedById: actor.id
+                    }))
+                  }
+                }
+              : {})
+          },
+          include: {
+            createdBy: { select: taskUserSelect },
+            assignedTo: { select: taskUserSelect },
+            client: { select: taskClientSelect },
+            project: { select: taskProjectSelect },
+            attachments: {
+              where: { OR: [{ commentId: null }, { comment: { isInternal: false } }] },
+              select: taskAttachmentMetaSelect,
+              orderBy: { createdAt: 'asc' }
+            }
+          }
+        });
+      } catch (err) {
+        await cleanupStoredFiles(uploadedFiles);
+        throw err;
+      }
+
+      await prisma.taskComment.create({
+        data: {
+          taskId,
+          userId: actor.id,
+          action: statusChanged ? 'STATUS_CHANGED' : 'UPDATED',
+          oldStatus: statusChanged ? existing.status : null,
+          newStatus: statusChanged ? nextStatus : null,
+          isInternal: false,
+          comment: statusChanged ? `Client updated status to ${nextStatus}.` : 'Client updated task details.'
+        }
+      });
+
+      return formatTaskRecord(updated, actor, []);
+    }
+
     const [existing, subUserIds, visibleUserIds] = await Promise.all([
       this.assertTaskAccess(actor, taskId),
       getDescendantUserIds(actor.companyId, actor.id),
@@ -553,7 +1059,7 @@ export class TaskService {
           throw buildError('Forbidden: You can only reassign tasks to yourself or your sub-users.', 403, 'assignedToId');
         }
         const assignee = await prisma.user.findFirst({
-          where: { id: candidateId, companyId: actor.companyId, isActive: true },
+          where: { id: candidateId, companyId: actor.companyId, isActive: true, userType: 'STAFF' },
           select: { id: true }
         });
         if (!assignee) {
@@ -578,37 +1084,100 @@ export class TaskService {
       throw buildError('Task title cannot be empty.', 400, 'title');
     }
 
+    let nextProjectId = existing.projectId;
+    let nextClientId = existing.clientId;
+    if (data.projectId !== undefined) {
+      if (!data.projectId) {
+        nextProjectId = null;
+      } else {
+        const proj = await prisma.project.findFirst({
+          where: { id: data.projectId, companyId: actor.companyId, deletedAt: null },
+          select: { id: true, clientId: true }
+        });
+        if (!proj) throw buildError('Project not found in this company.', 404, 'projectId');
+        nextProjectId = proj.id;
+        nextClientId = proj.clientId;
+      }
+    } else if (data.clientId !== undefined) {
+      nextClientId = data.clientId || null;
+    }
+
+    const nextIsClientVisible =
+      existing.source === 'CLIENT'
+        ? true
+        : data.isClientVisible !== undefined
+          ? Boolean(parseBooleanField(data.isClientVisible, existing.isClientVisible) && nextClientId)
+          : existing.isClientVisible;
+
     const nextDescription = normalizeOptionalText(data.description);
     const nextRemarks = normalizeOptionalText(data.remarks);
     const nextDueDate = normalizeOptionalDueDate(data.dueDate);
     const nextTaskDate = data.taskDate !== undefined ? normalizeTaskDateToUtcMidnight(data.taskDate) : existing.taskDate;
+    const clientCaller = isClientUser(actor);
 
     const statusChanged = nextStatus !== existing.status;
     const assigneeChanged = nextAssigneeId !== existing.assignedToId;
 
-    const updated = await prisma.task.update({
-      where: { id: taskId },
-      data: {
-        title: nextTitle,
-        description: nextDescription !== undefined ? nextDescription : existing.description,
-        priority: nextPriority,
-        status: nextStatus,
-        taskDate: nextTaskDate,
-        dueDate: nextDueDate !== undefined ? nextDueDate : existing.dueDate,
-        completedAt:
-          nextStatus === 'COMPLETED' && existing.status !== 'COMPLETED'
-            ? new Date()
-            : nextStatus !== 'COMPLETED'
-            ? null
-            : existing.completedAt,
-        assignedToId: nextAssigneeId,
-        remarks: nextRemarks !== undefined ? nextRemarks : existing.remarks
-      },
-      include: {
-        createdBy: { select: taskUserSelect },
-        assignedTo: { select: taskUserSelect }
-      }
-    });
+    const uploadedFiles = await uploadPreparedFiles(
+      `tasks/${actor.companyId}/${existing.taskNumber}`,
+      preparedFiles
+    );
+
+    let updated;
+    try {
+      updated = await prisma.task.update({
+        where: { id: taskId },
+        data: {
+          title: nextTitle,
+          description: nextDescription !== undefined ? nextDescription : existing.description,
+          priority: nextPriority,
+          status: nextStatus,
+          taskDate: nextTaskDate,
+          dueDate: nextDueDate !== undefined ? nextDueDate : existing.dueDate,
+          completedAt:
+            nextStatus === 'COMPLETED' && existing.status !== 'COMPLETED'
+              ? new Date()
+              : nextStatus !== 'COMPLETED'
+              ? null
+              : existing.completedAt,
+          assignedToId: nextAssigneeId,
+          clientId: nextClientId,
+          projectId: nextProjectId,
+          isClientVisible: nextIsClientVisible,
+          remarks: nextRemarks !== undefined ? nextRemarks : existing.remarks,
+          ...(uploadedFiles.length > 0
+            ? {
+                attachments: {
+                  create: uploadedFiles.map((a) => ({
+                    fileName: a.fileName,
+                    mimeType: a.mimeType,
+                    fileSize: a.fileSize,
+                    filePath: a.filePath,
+                    storageProvider: a.storageProvider,
+                    uploadedById: actor.id
+                  }))
+                }
+              }
+            : {})
+        },
+        include: {
+          createdBy: { select: taskUserSelect },
+          assignedTo: { select: taskUserSelect },
+          client: { select: taskClientSelect },
+          project: { select: taskProjectSelect },
+          attachments: {
+            ...(clientCaller
+              ? { where: { OR: [{ commentId: null }, { comment: { isInternal: false } }] } }
+              : {}),
+            select: taskAttachmentMetaSelect,
+            orderBy: { createdAt: 'asc' }
+          }
+        }
+      });
+    } catch (err) {
+      await cleanupStoredFiles(uploadedFiles);
+      throw err;
+    }
 
     const action = statusChanged ? 'STATUS_CHANGED' : assigneeChanged ? 'REASSIGNED' : 'UPDATED';
     const activityMessage = statusChanged
@@ -626,9 +1195,21 @@ export class TaskService {
         action,
         oldStatus: statusChanged ? existing.status : null,
         newStatus: statusChanged ? nextStatus : null,
+        isInternal: !nextIsClientVisible,
         comment: activityMessage
       }
     });
+
+    if (statusChanged && nextIsClientVisible && updated.client?.userId) {
+      await notifyUserSafe({
+        companyId: actor.companyId,
+        userId: updated.client.userId,
+        title: `Task ${updated.taskNumber} Updated: ${nextStatus}`,
+        message: `${updated.title}`,
+        type: 'TASK_STATUS',
+        link: `/tasks/${updated.id}`
+      });
+    }
 
     return formatTaskRecord(updated, actor, subUserIds);
   }
@@ -641,12 +1222,22 @@ export class TaskService {
   ) {
     const [existing, subUserIds] = await Promise.all([
       this.assertTaskAccess(actor, taskId),
-      getDescendantUserIds(actor.companyId, actor.id)
+      isClientUser(actor) ? Promise.resolve([]) : getDescendantUserIds(actor.companyId, actor.id)
     ]);
 
     const nextStatus = statusInput?.toUpperCase();
     if (!nextStatus || !TASK_STATUSES.includes(nextStatus as any)) {
       throw buildError(`Invalid status. Allowed values: ${TASK_STATUSES.join(', ')}`, 400, 'status');
+    }
+
+    if (isClientUser(actor)) {
+      if (existing.createdById !== actor.id || existing.status !== 'TODO' || nextStatus !== 'CANCELLED') {
+        throw buildError(
+          'Forbidden: Clients can only cancel their own TODO tasks. Only Super Admin can update work progress.',
+          403,
+          'status'
+        );
+      }
     }
 
     const updated = await prisma.task.update({
@@ -657,7 +1248,9 @@ export class TaskService {
       },
       include: {
         createdBy: { select: taskUserSelect },
-        assignedTo: { select: taskUserSelect }
+        assignedTo: { select: taskUserSelect },
+        client: { select: taskClientSelect },
+        project: { select: taskProjectSelect }
       }
     });
 
@@ -668,34 +1261,268 @@ export class TaskService {
         action: 'STATUS_CHANGED',
         oldStatus: existing.status,
         newStatus: nextStatus,
+        isInternal: false,
         comment: comment?.trim() || `Status changed from ${existing.status} to ${nextStatus}`
       }
     });
 
+    if (isClientUser(actor) && updated.assignedToId) {
+      await notifyUserSafe({
+        companyId: actor.companyId,
+        userId: updated.assignedToId,
+        title: `Client Cancelled Task: ${updated.taskNumber}`,
+        message: `${updated.client?.companyName || 'Client'} cancelled "${updated.title}".`,
+        type: 'TASK_STATUS',
+        link: `/tasks/${updated.id}`
+      });
+    } else if (!isClientUser(actor) && updated.isClientVisible && updated.client?.userId) {
+      await notifyUserSafe({
+        companyId: actor.companyId,
+        userId: updated.client.userId,
+        title: `Task ${updated.taskNumber}: ${nextStatus}`,
+        message: `${updated.title}`,
+        type: 'TASK_STATUS',
+        link: `/tasks/${updated.id}`
+      });
+    }
+
     return formatTaskRecord(updated, actor, subUserIds);
   }
 
-  static async addComment(actor: AuthenticatedUser, taskId: string, commentText: string) {
-    await this.assertTaskAccess(actor, taskId);
-    const clean = commentText?.trim();
-    if (!clean) {
-      throw buildError('Comment text is required.', 400, 'comment');
+  static async addComment(
+    actor: AuthenticatedUser,
+    taskId: string,
+    commentText?: string,
+    isInternalInput?: boolean | string,
+    attachmentsInput?: AttachmentInput[],
+    files?: Express.Multer.File[]
+  ) {
+    const existing = await this.assertTaskAccess(actor, taskId);
+    const prepared = prepareAttachmentFiles(files, attachmentsInput);
+    const clean = commentText?.trim() || '';
+    if (!clean && prepared.length === 0) {
+      throw buildError('Comment text or attachment is required.', 400, 'comment');
     }
 
-    return prisma.taskComment.create({
-      data: {
-        taskId,
-        userId: actor.id,
-        action: 'COMMENT',
-        comment: clean
-      },
+    const clientCaller = isClientUser(actor);
+    const isInternal = clientCaller ? false : parseBooleanField(isInternalInput, false);
+    const finalComment =
+      clean || `Attached ${prepared.length} document${prepared.length > 1 ? 's' : ''}.`;
+
+    const uploaded = await uploadPreparedFiles(
+      `tasks/${actor.companyId}/${existing.taskNumber}`,
+      prepared
+    );
+
+    let created;
+    try {
+      created = await prisma.taskComment.create({
+        data: {
+          taskId,
+          userId: actor.id,
+          action: 'COMMENT',
+          comment: finalComment,
+          isInternal,
+          ...(uploaded.length > 0
+            ? {
+                attachments: {
+                  create: uploaded.map((a) => ({
+                    taskId,
+                    fileName: a.fileName,
+                    mimeType: a.mimeType,
+                    fileSize: a.fileSize,
+                    filePath: a.filePath,
+                    storageProvider: a.storageProvider,
+                    uploadedById: actor.id
+                  }))
+                }
+              }
+            : {})
+        },
+        include: {
+          user: { select: timelineUserSelect },
+          attachments: {
+            select: taskAttachmentMetaSelect,
+            orderBy: { createdAt: 'asc' }
+          }
+        }
+      });
+    } catch (err) {
+      await cleanupStoredFiles(uploaded);
+      throw err;
+    }
+
+    if (clientCaller && existing.assignedToId) {
+      await notifyUserSafe({
+        companyId: actor.companyId,
+        userId: existing.assignedToId,
+        title: `Client Comment on ${existing.taskNumber}`,
+        message: `${existing.client?.companyName || 'Client'}: ${finalComment.slice(0, 120)}`,
+        type: 'TASK_COMMENT',
+        link: `/tasks/${existing.id}`
+      });
+    } else if (!clientCaller && !isInternal && existing.isClientVisible && existing.client?.userId) {
+      await notifyUserSafe({
+        companyId: actor.companyId,
+        userId: existing.client.userId,
+        title: `New Comment on ${existing.taskNumber}`,
+        message: finalComment.slice(0, 120),
+        type: 'TASK_COMMENT',
+        link: `/tasks/${existing.id}`
+      });
+    }
+
+    return created;
+  }
+
+  static async addAttachments(
+    actor: AuthenticatedUser,
+    taskId: string,
+    attachmentsInput?: AttachmentInput[],
+    files?: Express.Multer.File[]
+  ) {
+    const [existing, subUserIds] = await Promise.all([
+      this.assertTaskAccess(actor, taskId),
+      isClientUser(actor) ? Promise.resolve([]) : getDescendantUserIds(actor.companyId, actor.id)
+    ]);
+    const permissions = formatTaskPermissions(existing, actor, subUserIds);
+    if (!permissions.canEdit) {
+      throw buildError('Forbidden: You do not have permission to attach documents to this task.', 403);
+    }
+
+    const prepared = prepareAttachmentFiles(files, attachmentsInput);
+    if (prepared.length === 0) {
+      throw buildError('Please select at least one document to upload.', 400, 'attachments');
+    }
+
+    const uploaded = await uploadPreparedFiles(
+      `tasks/${actor.companyId}/${existing.taskNumber}`,
+      prepared
+    );
+
+    try {
+      const created = await prisma.$transaction(
+        uploaded.map((a) =>
+          prisma.taskAttachment.create({
+            data: {
+              taskId,
+              fileName: a.fileName,
+              mimeType: a.mimeType,
+              fileSize: a.fileSize,
+              filePath: a.filePath,
+              storageProvider: a.storageProvider,
+              uploadedById: actor.id
+            },
+            select: taskAttachmentMetaSelect
+          })
+        )
+      );
+      return created;
+    } catch (err) {
+      await cleanupStoredFiles(uploaded);
+      throw err;
+    }
+  }
+
+  private static async findAuthorizedTaskAttachment(
+    actor: AuthenticatedUser,
+    taskId: string,
+    attachmentId: string
+  ) {
+    await this.assertTaskAccess(actor, taskId);
+    const attachment = await prisma.taskAttachment.findFirst({
+      where: { id: attachmentId, taskId },
       include: {
-        user: { select: timelineUserSelect }
+        comment: { select: { id: true, isInternal: true } }
       }
     });
+    if (!attachment) {
+      throw buildError('Attachment not found.', 404);
+    }
+    if (isClientUser(actor) && attachment.comment?.isInternal) {
+      throw buildError('Forbidden: Internal attachments cannot be accessed by client.', 403);
+    }
+    return attachment;
+  }
+
+  static async getAttachment(
+    actor: AuthenticatedUser,
+    taskId: string,
+    attachmentId: string,
+    download = false
+  ) {
+    const attachment = await this.findAuthorizedTaskAttachment(actor, taskId, attachmentId);
+    const downloadUrl =
+      attachment.storageProvider === 'R2'
+        ? await StorageService.getSignedUrl({
+            filePath: attachment.filePath,
+            fileName: attachment.fileName,
+            mimeType: attachment.mimeType,
+            download
+          })
+        : null;
+
+    return {
+      id: attachment.id,
+      fileName: attachment.fileName,
+      mimeType: attachment.mimeType,
+      fileSize: attachment.fileSize,
+      filePath: attachment.filePath,
+      storageProvider: attachment.storageProvider,
+      downloadUrl,
+      commentId: attachment.commentId,
+      uploadedById: attachment.uploadedById,
+      createdAt: attachment.createdAt
+    };
+  }
+
+  static async getAttachmentBuffer(
+    actor: AuthenticatedUser,
+    taskId: string,
+    attachmentId: string
+  ) {
+    const attachment = await this.findAuthorizedTaskAttachment(actor, taskId, attachmentId);
+    const buffer = await StorageService.getFileBuffer(
+      attachment.filePath,
+      attachment.storageProvider
+    );
+    return {
+      fileName: attachment.fileName,
+      mimeType: attachment.mimeType,
+      buffer
+    };
+  }
+
+  static async deleteAttachment(actor: AuthenticatedUser, taskId: string, attachmentId: string) {
+    const [existing, subUserIds] = await Promise.all([
+      this.assertTaskAccess(actor, taskId),
+      isClientUser(actor) ? Promise.resolve([]) : getDescendantUserIds(actor.companyId, actor.id)
+    ]);
+    const permissions = formatTaskPermissions(existing, actor, subUserIds);
+    if (!permissions.canEdit) {
+      throw buildError('Forbidden: You do not have permission to delete attachments from this task.', 403);
+    }
+
+    const attachment = await prisma.taskAttachment.findFirst({
+      where: { id: attachmentId, taskId }
+    });
+    if (!attachment) {
+      throw buildError('Attachment not found.', 404);
+    }
+    if (isClientUser(actor) && attachment.uploadedById !== actor.id) {
+      throw buildError('Forbidden: Clients can only delete documents they uploaded.', 403);
+    }
+
+    await prisma.taskAttachment.delete({ where: { id: attachmentId } });
+    await StorageService.deleteFile(attachment.filePath, attachment.storageProvider);
+    return { deleted: true, id: attachmentId };
   }
 
   static async deleteTask(actor: AuthenticatedUser, taskId: string) {
+    if (isClientUser(actor)) {
+      throw buildError('Forbidden: Clients cannot delete tasks. Please cancel a TODO task instead.', 403);
+    }
+
     const [existing, subUserIds] = await Promise.all([
       this.assertTaskAccess(actor, taskId),
       getDescendantUserIds(actor.companyId, actor.id)
@@ -706,7 +1533,12 @@ export class TaskService {
       throw buildError('Forbidden: Only the task creator, a parent user, or Super Admin can delete this task.', 403);
     }
 
+    const filesToCleanup = (existing.attachments || []).map((a: any) => ({
+      filePath: a.filePath,
+      storageProvider: a.storageProvider
+    }));
     await prisma.task.delete({ where: { id: taskId } });
+    await cleanupStoredFiles(filesToCleanup);
     return { deleted: true, id: taskId };
   }
 }

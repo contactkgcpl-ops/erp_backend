@@ -17,7 +17,7 @@ export interface CompanyUserNode {
  */
 export async function getCompanyUserNodes(companyId: string): Promise<CompanyUserNode[]> {
   const users = await prisma.user.findMany({
-    where: { companyId },
+    where: { companyId, userType: 'STAFF' },
     select: {
       id: true,
       firstName: true,
@@ -54,7 +54,7 @@ export async function getCompanyUserNodes(companyId: string): Promise<CompanyUse
  */
 export async function getDescendantUserIds(companyId: string, parentUserId: string): Promise<string[]> {
   const users = await prisma.user.findMany({
-    where: { companyId },
+    where: { companyId, userType: 'STAFF' },
     select: { id: true, parentUserId: true }
   });
 
