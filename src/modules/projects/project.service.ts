@@ -1131,15 +1131,13 @@ export class ProjectService {
       updateId,
       attachmentId
     );
-    const downloadUrl =
-      attachment.storageProvider === 'R2'
-        ? await StorageService.getSignedUrl({
-            filePath: attachment.filePath,
-            fileName: attachment.fileName,
-            mimeType: attachment.mimeType,
-            download
-          })
-        : null;
+    const downloadUrl = await StorageService.getSignedUrl({
+      filePath: attachment.filePath,
+      fileName: attachment.fileName,
+      mimeType: attachment.mimeType,
+      storageProvider: attachment.storageProvider,
+      download
+    });
 
     return {
       id: attachment.id,

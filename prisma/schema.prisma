@@ -1556,7 +1556,7 @@ model TaskAttachment {
   mimeType        String
   fileSize        Int
   filePath        String
-  storageProvider String       @default("LOCAL") // R2 | LOCAL
+  storageProvider String       @default("LOCAL") // CLOUDINARY | LOCAL
   uploadedById    String?
   createdAt       DateTime     @default(now())
   task            Task         @relation(fields: [taskId], references: [id], onDelete: Cascade)
@@ -1786,7 +1786,7 @@ model ProjectUpdateAttachment {
   mimeType        String
   fileSize        Int
   filePath        String
-  storageProvider String        @default("LOCAL") // R2 | LOCAL
+  storageProvider String        @default("LOCAL") // CLOUDINARY | LOCAL
   uploadedById    String?
   createdAt       DateTime      @default(now())
   update          ProjectUpdate @relation(fields: [updateId], references: [id], onDelete: Cascade)
