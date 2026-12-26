@@ -476,9 +476,13 @@ export class AuthService {
       expiresIn: env.JWT_EXPIRES_IN as any
     });
 
-    const refreshToken = jwt.sign({ userId: user.id, companyId: user.companyId }, env.JWT_REFRESH_SECRET, {
-      expiresIn: env.JWT_REFRESH_EXPIRES_IN as any
-    });
+    const refreshToken = jwt.sign(
+      { userId: user.id, companyId: user.companyId, sessionId: session.id },
+      env.JWT_REFRESH_SECRET,
+      {
+        expiresIn: env.JWT_REFRESH_EXPIRES_IN as any
+      }
+    );
 
     await prisma.user.update({
       where: { id: user.id },
@@ -525,21 +529,33 @@ export class AuthService {
       if (!refreshToken) {
         throw createHttpError('Refresh token is required.', 401);
       }
-      const decoded = jwt.verify(refreshToken, env.JWT_REFRESH_SECRET) as { userId: string };
+      const decoded = jwt.verify(refreshToken, env.JWT_REFRESH_SECRET) as {
+        userId: string;
+        sessionId?: string;
+      };
 
       const user = await prisma.user.findUnique({
         where: { id: decoded.userId }
       });
 
-      if (!user || user.refreshToken !== refreshToken || !user.isActive) {
+      if (!user || !user.refreshToken || !user.isActive) {
         throw createHttpError('Invalid refresh token', 401);
       }
 
-      const activeSession = await prisma.userSessionLog.findFirst({
-        where: { userId: user.id, isActive: true },
-        orderBy: { loginAt: 'desc' },
-        select: { id: true }
-      });
+      const activeSession = decoded.sessionId
+        ? await prisma.userSessionLog.findFirst({
+            where: { id: decoded.sessionId, userId: user.id, isActive: true },
+            select: { id: true }
+          })
+        : await prisma.userSessionLog.findFirst({
+            where: { userId: user.id, isActive: true },
+            orderBy: { loginAt: 'desc' },
+            select: { id: true }
+          });
+
+      if (decoded.sessionId && !activeSession) {
+        throw createHttpError('Session has ended or been revoked. Please sign in again.', 401);
+      }
 
       const payload: Record<string, any> = { userId: user.id, companyId: user.companyId };
       if (activeSession?.id) {
@@ -559,10 +575,15 @@ export class AuthService {
 
   static async logout(userId: string, sessionId?: string | null) {
     await SessionService.endSession(userId, sessionId, 'MANUAL');
-    await prisma.user.update({
-      where: { id: userId },
-      data: { refreshToken: null }
+    const remainingActive = await prisma.userSessionLog.count({
+      where: { userId, isActive: true }
     });
+    if (remainingActive === 0) {
+      await prisma.user.update({
+        where: { id: userId },
+        data: { refreshToken: null }
+      });
+    }
     return true;
   }
 

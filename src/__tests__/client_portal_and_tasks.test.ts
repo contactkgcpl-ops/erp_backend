@@ -514,6 +514,65 @@ describe('User Type (STAFF vs CLIENT), Client Portal, Project Tracking & Tasks R
     expect(updInDash.attachments[0].filePath).toContain('project-updates/');
   });
 
+  it('allows concurrent browser sessions without kicking out previous session and supports /auth/refresh + per-session logout', async () => {
+    const staffRow = await prisma.user.findUnique({ where: { id: staffUserId } });
+    expect(staffRow?.email).toBeTruthy();
+
+    // Browser A logs in
+    const loginA = await request(app)
+      .post('/api/v1/auth/login')
+      .send({ email: staffRow!.email, password: 'TestPass123' });
+    expect(loginA.status).toBe(200);
+    const tokenA = loginA.body.data.accessToken;
+    const refreshA = loginA.body.data.refreshToken;
+
+    // Browser B logs in with the SAME account
+    const loginB = await request(app)
+      .post('/api/v1/auth/login')
+      .send({ email: staffRow!.email, password: 'TestPass123' });
+    expect(loginB.status).toBe(200);
+    const tokenB = loginB.body.data.accessToken;
+
+    // Browser A MUST remain valid (no AUTO_NEXT_LOGIN kickout)
+    const meA = await request(app)
+      .get('/api/v1/auth/me')
+      .set('Authorization', `Bearer ${tokenA}`);
+    expect(meA.status).toBe(200);
+
+    const meB = await request(app)
+      .get('/api/v1/auth/me')
+      .set('Authorization', `Bearer ${tokenB}`);
+    expect(meB.status).toBe(200);
+
+    // Browser A refreshes its token silently while Browser B is active
+    const refreshResA = await request(app)
+      .post('/api/v1/auth/refresh')
+      .send({ refreshToken: refreshA });
+    expect(refreshResA.status).toBe(200);
+    expect(refreshResA.body.data.accessToken).toBeTruthy();
+
+    const refreshedMeA = await request(app)
+      .get('/api/v1/auth/me')
+      .set('Authorization', `Bearer ${refreshResA.body.data.accessToken}`);
+    expect(refreshedMeA.status).toBe(200);
+
+    // Browser A logs out -> ends Browser A session only, Browser B stays active
+    const logoutA = await request(app)
+      .post('/api/v1/auth/logout')
+      .set('Authorization', `Bearer ${tokenA}`);
+    expect(logoutA.status).toBe(200);
+
+    const meAfterLogoutA = await request(app)
+      .get('/api/v1/auth/me')
+      .set('Authorization', `Bearer ${tokenA}`);
+    expect(meAfterLogoutA.status).toBe(401);
+
+    const meAfterLogoutB = await request(app)
+      .get('/api/v1/auth/me')
+      .set('Authorization', `Bearer ${tokenB}`);
+    expect(meAfterLogoutB.status).toBe(200);
+  });
+
   it('syncs Client deactivation & revokes client session immediately', async () => {
     const toggleRes = await request(app)
       .patch(`/api/v1/auth/users/${clientAUserId}/status`)

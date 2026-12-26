@@ -78,7 +78,8 @@ export class SessionService {
   }
 
   /**
-   * Records a login session and closes any stale open session for the user.
+   * Records a new login session while allowing concurrent browser/device sessions,
+   * and closes only stale open sessions older than 7 days.
    */
   static async startSession(params: {
     companyId: string;
@@ -88,8 +89,28 @@ export class SessionService {
   }) {
     const now = new Date();
     const workDate = formatWorkDate(now);
+    const staleCutoff = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000);
 
-    await this.closeAllUserSessions(params.userId, 'AUTO_NEXT_LOGIN');
+    const staleSessions = await prisma.userSessionLog.findMany({
+      where: {
+        userId: params.userId,
+        isActive: true,
+        loginAt: { lt: staleCutoff }
+      }
+    });
+
+    for (const stale of staleSessions) {
+      const durationMinutes = Math.max(0, Math.round((now.getTime() - stale.loginAt.getTime()) / 60000));
+      await prisma.userSessionLog.update({
+        where: { id: stale.id },
+        data: {
+          logoutAt: now,
+          durationMinutes,
+          logoutType: 'AUTO_NEXT_LOGIN',
+          isActive: false
+        }
+      });
+    }
 
     return prisma.userSessionLog.create({
       data: {
