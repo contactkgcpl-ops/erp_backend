@@ -637,6 +637,7 @@ export class ProjectService {
         include: {
           createdBy: { select: { id: true, firstName: true, lastName: true, email: true } },
           assignedTo: { select: { id: true, firstName: true, lastName: true, email: true } },
+          milestone: { select: { id: true, title: true, status: true, dueDate: true } },
           attachments: {
             ...(clientCaller
               ? { where: { OR: [{ commentId: null }, { comment: { isInternal: false } }] } }
@@ -1225,6 +1226,7 @@ export class ProjectService {
         where: { companyId, clientId: client.id, isClientVisible: true },
         include: {
           project: { select: { id: true, code: true, name: true } },
+          milestone: { select: { id: true, title: true, status: true, dueDate: true } },
           assignedTo: { select: { id: true, firstName: true, lastName: true, email: true } }
         },
         orderBy: { createdAt: 'desc' }
@@ -1273,6 +1275,15 @@ export class ProjectService {
           tasksCount: projTasks.length,
           pendingTasksCount: projTasks.filter((t) => !['COMPLETED', 'CANCELLED'].includes(t.status)).length,
           completedTasksCount: projTasks.filter((t) => t.status === 'COMPLETED').length,
+          milestones: p.milestones.map((m) => ({
+            id: m.id,
+            title: m.title,
+            description: m.description,
+            status: m.status,
+            dueDate: m.dueDate,
+            sortOrder: m.sortOrder,
+            completedAt: m.completedAt
+          })),
           nextMilestone: nextMilestone
             ? {
                 id: nextMilestone.id,

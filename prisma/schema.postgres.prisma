@@ -1509,6 +1509,7 @@ model Task {
   assignedToId    String?
   clientId        String?
   projectId       String?
+  milestoneId     String?
   source          String        @default("INTERNAL") // INTERNAL | CLIENT
   isClientVisible Boolean       @default(false)
   remarks         String?
@@ -1517,8 +1518,9 @@ model Task {
   company         Company       @relation(fields: [companyId], references: [id], onDelete: Cascade)
   createdBy       User          @relation("CreatedTasks", fields: [createdById], references: [id])
   assignedTo      User?         @relation("AssignedTasks", fields: [assignedToId], references: [id], onDelete: SetNull)
-  client          Client?       @relation(fields: [clientId], references: [id], onDelete: SetNull)
-  project         Project?         @relation(fields: [projectId], references: [id], onDelete: SetNull)
+  client          Client?           @relation(fields: [clientId], references: [id], onDelete: SetNull)
+  project         Project?          @relation(fields: [projectId], references: [id], onDelete: SetNull)
+  milestone       ProjectMilestone? @relation(fields: [milestoneId], references: [id], onDelete: SetNull)
   comments        TaskComment[]
   attachments     TaskAttachment[]
 
@@ -1528,6 +1530,7 @@ model Task {
   @@index([companyId, taskDate])
   @@index([companyId, clientId, isClientVisible])
   @@index([companyId, projectId])
+  @@index([milestoneId])
   @@index([companyId, source])
 }
 
@@ -1760,6 +1763,7 @@ model ProjectMilestone {
   createdAt   DateTime  @default(now())
   updatedAt   DateTime  @updatedAt
   project     Project   @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  tasks       Task[]
 
   @@index([projectId, sortOrder])
 }

@@ -50,6 +50,13 @@ const taskProjectSelect = {
   status: true
 };
 
+const taskMilestoneSelect = {
+  id: true,
+  title: true,
+  status: true,
+  dueDate: true
+};
+
 function buildError(message: string, statusCode: number, field?: string) {
   const err: any = new Error(message);
   err.statusCode = statusCode;
@@ -329,6 +336,35 @@ export class TaskService {
     };
   }
 
+  private static async resolveValidatedMilestone(
+    actor: AuthenticatedUser,
+    milestoneIdInput: string | null | undefined,
+    expectedProjectId?: string | null
+  ) {
+    const cleanId = milestoneIdInput?.trim();
+    if (!cleanId) return null;
+
+    const milestone = await prisma.projectMilestone.findFirst({
+      where: { id: cleanId },
+      include: {
+        project: {
+          select: { id: true, companyId: true, clientId: true, deletedAt: true }
+        }
+      }
+    });
+
+    if (!milestone || milestone.project.companyId !== actor.companyId || milestone.project.deletedAt) {
+      throw buildError('Project milestone not found.', 404, 'milestoneId');
+    }
+    if (isClientUser(actor) && milestone.project.clientId !== actor.clientId) {
+      throw buildError('Forbidden: Selected milestone does not belong to your account.', 403, 'milestoneId');
+    }
+    if (expectedProjectId && milestone.projectId !== expectedProjectId) {
+      throw buildError('Selected milestone does not belong to the chosen project.', 400, 'milestoneId');
+    }
+    return milestone;
+  }
+
   private static async assertTaskAccess(actor: AuthenticatedUser, taskId: string) {
     const clientCaller = isClientUser(actor);
     const task = await prisma.task.findFirst({
@@ -338,6 +374,7 @@ export class TaskService {
         assignedTo: { select: taskUserSelect },
         client: { select: taskClientSelect },
         project: { select: taskProjectSelect },
+        milestone: { select: taskMilestoneSelect },
         attachments: {
           ...(clientCaller
             ? { where: { OR: [{ commentId: null }, { comment: { isInternal: false } }] } }
@@ -392,6 +429,7 @@ export class TaskService {
       subUserId?: string;
       clientId?: string;
       projectId?: string;
+      milestoneId?: string;
       source?: string;
       status?: string;
       priority?: string;
@@ -421,6 +459,7 @@ export class TaskService {
     if (query.status) andClauses.push({ status: query.status.toUpperCase() });
     if (query.priority) andClauses.push({ priority: query.priority.toUpperCase() });
     if (query.projectId?.trim()) andClauses.push({ projectId: query.projectId.trim() });
+    if (query.milestoneId?.trim()) andClauses.push({ milestoneId: query.milestoneId.trim() });
 
     if (!isClientUser(actor)) {
       if (query.clientId?.trim()) andClauses.push({ clientId: query.clientId.trim() });
@@ -465,6 +504,7 @@ export class TaskService {
           assignedTo: { select: taskUserSelect },
           client: { select: taskClientSelect },
           project: { select: taskProjectSelect },
+        milestone: { select: taskMilestoneSelect },
           _count: {
             select: {
               comments: clientCaller ? { where: { isInternal: false } } : true,
@@ -616,6 +656,7 @@ export class TaskService {
       assignedToId?: string | null;
       clientId?: string | null;
       projectId?: string | null;
+      milestoneId?: string | null;
       isClientVisible?: boolean | string;
       remarks?: string | null;
       attachments?: AttachmentInput[];
@@ -686,6 +727,19 @@ export class TaskService {
         validatedProjectId = project.id;
       }
 
+      let validatedMilestoneId: string | null = null;
+      if (data.milestoneId?.trim()) {
+        const milestone = await this.resolveValidatedMilestone(
+          actor,
+          data.milestoneId,
+          validatedProjectId
+        );
+        if (milestone) {
+          validatedMilestoneId = milestone.id;
+          validatedProjectId = milestone.projectId;
+        }
+      }
+
       const taskNumber = await generateDocumentNumber(actor.companyId, 'TASK', 'TSK');
       const taskDate = normalizeTaskDateToUtcMidnight(data.taskDate);
       const dueDate = normalizeOptionalDueDate(data.dueDate) ?? null;
@@ -710,6 +764,7 @@ export class TaskService {
             assignedToId: superAdminAssigneeId,
             clientId: actor.clientId,
             projectId: validatedProjectId,
+            milestoneId: validatedMilestoneId,
             source: 'CLIENT',
             isClientVisible: true,
             remarks: normalizeOptionalText(data.remarks) ?? null,
@@ -742,6 +797,7 @@ export class TaskService {
             assignedTo: { select: taskUserSelect },
             client: { select: taskClientSelect },
             project: { select: taskProjectSelect },
+            milestone: { select: taskMilestoneSelect },
             attachments: {
               select: taskAttachmentMetaSelect,
               orderBy: { createdAt: 'asc' }
@@ -807,6 +863,7 @@ export class TaskService {
 
     let resolvedProjectId: string | null = null;
     let resolvedClientId: string | null = data.clientId?.trim() || null;
+    let resolvedMilestoneId: string | null = null;
 
     if (data.projectId?.trim()) {
       const project = await prisma.project.findFirst({
@@ -825,6 +882,19 @@ export class TaskService {
       });
       if (!client) {
         throw buildError('Client not found in this company.', 404, 'clientId');
+      }
+    }
+
+    if (data.milestoneId?.trim()) {
+      const milestone = await this.resolveValidatedMilestone(
+        actor,
+        data.milestoneId,
+        resolvedProjectId
+      );
+      if (milestone) {
+        resolvedMilestoneId = milestone.id;
+        resolvedProjectId = milestone.projectId;
+        resolvedClientId = milestone.project.clientId;
       }
     }
 
@@ -857,6 +927,7 @@ export class TaskService {
           assignedToId: targetUserId,
           clientId: resolvedClientId,
           projectId: resolvedProjectId,
+          milestoneId: resolvedMilestoneId,
           source: 'INTERNAL',
           isClientVisible,
           remarks: normalizeOptionalText(data.remarks) ?? null,
@@ -889,6 +960,7 @@ export class TaskService {
           assignedTo: { select: taskUserSelect },
           client: { select: taskClientSelect },
           project: { select: taskProjectSelect },
+        milestone: { select: taskMilestoneSelect },
           attachments: {
             select: taskAttachmentMetaSelect,
             orderBy: { createdAt: 'asc' }
@@ -945,6 +1017,7 @@ export class TaskService {
       assignedToId?: string | null;
       clientId?: string | null;
       projectId?: string | null;
+      milestoneId?: string | null;
       isClientVisible?: boolean | string;
       remarks?: string | null;
       attachments?: AttachmentInput[];
@@ -997,6 +1070,15 @@ export class TaskService {
 
       const nextDescription = normalizeOptionalText(data.description);
       const nextDueDate = normalizeOptionalDueDate(data.dueDate);
+      let nextMilestoneId = existing.milestoneId;
+      if (data.milestoneId !== undefined) {
+        if (!data.milestoneId) {
+          nextMilestoneId = null;
+        } else {
+          const ms = await this.resolveValidatedMilestone(actor, data.milestoneId, existing.projectId);
+          if (ms) nextMilestoneId = ms.id;
+        }
+      }
       const statusChanged = nextStatus !== existing.status;
       const uploadedFiles = await uploadPreparedFiles(
         `tasks/${actor.companyId}/${existing.taskNumber}`,
@@ -1014,6 +1096,7 @@ export class TaskService {
             status: nextStatus,
             dueDate: nextDueDate !== undefined ? nextDueDate : existing.dueDate,
             assignedToId: data.assignedToId?.trim() || existing.assignedToId,
+            milestoneId: nextMilestoneId,
             ...(uploadedFiles.length > 0
               ? {
                   attachments: {
@@ -1034,6 +1117,7 @@ export class TaskService {
             assignedTo: { select: taskUserSelect },
             client: { select: taskClientSelect },
             project: { select: taskProjectSelect },
+            milestone: { select: taskMilestoneSelect },
             attachments: {
               where: { OR: [{ commentId: null }, { comment: { isInternal: false } }] },
               select: taskAttachmentMetaSelect,
@@ -1111,20 +1195,42 @@ export class TaskService {
 
     let nextProjectId = existing.projectId;
     let nextClientId = existing.clientId;
+    let nextMilestoneId = existing.milestoneId;
     if (data.projectId !== undefined) {
       if (!data.projectId) {
         nextProjectId = null;
+        nextMilestoneId = null;
       } else {
         const proj = await prisma.project.findFirst({
           where: { id: data.projectId, companyId: actor.companyId, deletedAt: null },
           select: { id: true, clientId: true }
         });
         if (!proj) throw buildError('Project not found in this company.', 404, 'projectId');
+        if (proj.id !== existing.projectId) {
+          nextMilestoneId = null;
+        }
         nextProjectId = proj.id;
         nextClientId = proj.clientId;
       }
     } else if (data.clientId !== undefined) {
       nextClientId = data.clientId || null;
+      if (!nextClientId) {
+        nextProjectId = null;
+        nextMilestoneId = null;
+      }
+    }
+
+    if (data.milestoneId !== undefined) {
+      if (!data.milestoneId) {
+        nextMilestoneId = null;
+      } else {
+        const ms = await this.resolveValidatedMilestone(actor, data.milestoneId, nextProjectId);
+        if (ms) {
+          nextMilestoneId = ms.id;
+          nextProjectId = ms.projectId;
+          nextClientId = ms.project.clientId;
+        }
+      }
     }
 
     const nextIsClientVisible =
@@ -1168,6 +1274,7 @@ export class TaskService {
           assignedToId: nextAssigneeId,
           clientId: nextClientId,
           projectId: nextProjectId,
+          milestoneId: nextMilestoneId,
           isClientVisible: nextIsClientVisible,
           remarks: nextRemarks !== undefined ? nextRemarks : existing.remarks,
           ...(uploadedFiles.length > 0
@@ -1190,6 +1297,7 @@ export class TaskService {
           assignedTo: { select: taskUserSelect },
           client: { select: taskClientSelect },
           project: { select: taskProjectSelect },
+        milestone: { select: taskMilestoneSelect },
           attachments: {
             ...(clientCaller
               ? { where: { OR: [{ commentId: null }, { comment: { isInternal: false } }] } }

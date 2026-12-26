@@ -545,6 +545,35 @@ describe('User Type (STAFF vs CLIENT), Client Portal, Project Tracking & Tasks R
       .get(`/api/v1/tasks/${clientTaskByAdmin.body.data.id}`)
       .set('Authorization', `Bearer ${clientAToken}`);
     expect(clientFetchDirectTask.status).toBe(200);
+
+    // Client Dashboard exposes project milestones array directly
+    const dashWithMilestones = await request(app)
+      .get('/api/v1/client/dashboard')
+      .set('Authorization', `Bearer ${clientAToken}`);
+    expect(dashWithMilestones.status).toBe(200);
+    const dashProject = dashWithMilestones.body.data.projects.find((p: any) => p.id === projectA1Id);
+    expect(Array.isArray(dashProject?.milestones)).toBe(true);
+    expect(dashProject.milestones.some((m: any) => m.id === milestone2Id)).toBe(true);
+
+    // Client links a task directly to a project milestone
+    const msTaskRes = await request(app)
+      .post('/api/v1/tasks')
+      .set('Authorization', `Bearer ${clientAToken}`)
+      .send({
+        title: 'Milestone UAT sign-off task',
+        projectId: projectA1Id,
+        milestoneId: milestone2Id,
+        assignedToId: superAdminId
+      });
+    expect(msTaskRes.status).toBe(201);
+    expect(msTaskRes.body.data.milestoneId).toBe(milestone2Id);
+    expect(msTaskRes.body.data.milestone?.id).toBe(milestone2Id);
+
+    const msFilterRes = await request(app)
+      .get(`/api/v1/tasks?milestoneId=${milestone2Id}`)
+      .set('Authorization', `Bearer ${clientAToken}`);
+    expect(msFilterRes.status).toBe(200);
+    expect(msFilterRes.body.data.items.some((t: any) => t.id === msTaskRes.body.data.id)).toBe(true);
   });
 
   it('allows concurrent browser sessions without kicking out previous session and supports /auth/refresh + per-session logout', async () => {
