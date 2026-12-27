@@ -546,14 +546,24 @@ describe('User Type (STAFF vs CLIENT), Client Portal, Project Tracking & Tasks R
       .set('Authorization', `Bearer ${clientAToken}`);
     expect(clientFetchDirectTask.status).toBe(200);
 
-    // Client Dashboard exposes project milestones array directly
+    // Client Dashboard exposes project milestones array, completion %, delivery countdown, and actionRequiredTasks
     const dashWithMilestones = await request(app)
       .get('/api/v1/client/dashboard')
       .set('Authorization', `Bearer ${clientAToken}`);
     expect(dashWithMilestones.status).toBe(200);
+    expect(typeof dashWithMilestones.body.data.kpi.milestoneCompletionPercent).toBe('number');
+    expect(typeof dashWithMilestones.body.data.kpi.milestonePendingPercent).toBe('number');
+    expect(Array.isArray(dashWithMilestones.body.data.actionRequiredTasks)).toBe(true);
+    expect(
+      dashWithMilestones.body.data.actionRequiredTasks.some(
+        (t: any) => t.id === clientTaskByAdmin.body.data.id && t.client?.id === clientAId
+      )
+    ).toBe(true);
     const dashProject = dashWithMilestones.body.data.projects.find((p: any) => p.id === projectA1Id);
     expect(Array.isArray(dashProject?.milestones)).toBe(true);
     expect(dashProject.milestones.some((m: any) => m.id === milestone2Id)).toBe(true);
+    expect(dashProject.totalDays).toBeGreaterThan(0);
+    expect(typeof dashProject.remainingDays).toBe('number');
 
     // Client links a task directly to a project milestone
     const msTaskRes = await request(app)

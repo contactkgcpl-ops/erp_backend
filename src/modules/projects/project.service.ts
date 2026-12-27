@@ -1227,23 +1227,168 @@ export class ProjectService {
         include: {
           project: { select: { id: true, code: true, name: true } },
           milestone: { select: { id: true, title: true, status: true, dueDate: true } },
-          assignedTo: { select: { id: true, firstName: true, lastName: true, email: true } }
+          client: { select: { id: true, companyName: true, contactName: true, email: true } },
+          createdBy: { select: { id: true, firstName: true, lastName: true, email: true } },
+          assignedTo: { select: { id: true, firstName: true, lastName: true, email: true } },
+          _count: {
+            select: {
+              comments: { where: { isInternal: false } },
+              attachments: { where: { OR: [{ commentId: null }, { comment: { isInternal: false } }] } }
+            }
+          }
         },
         orderBy: { createdAt: 'desc' }
       })
     ]);
 
-    const totalMilestones = projects.reduce((sum, p) => sum + p.milestones.length, 0);
-    const completedMilestones = projects.reduce(
-      (sum, p) => sum + p.milestones.filter((m) => m.status === 'COMPLETED').length,
-      0
+    const msPerDay = 86_400_000;
+    const nowDate = new Date();
+    const todayUtc = Date.UTC(nowDate.getUTCFullYear(), nowDate.getUTCMonth(), nowDate.getUTCDate());
+
+    const computeTimeline = (
+      startDate?: Date | null,
+      expectedEndDate?: Date | null,
+      status?: string
+    ) => {
+      if (!expectedEndDate) {
+        return {
+          totalDays: null as number | null,
+          elapsedDays: null as number | null,
+          remainingDays: null as number | null,
+          timeElapsedPercent: 0,
+          deliveryState: status === 'COMPLETED' ? 'COMPLETED' : 'NO_SCHEDULE'
+        };
+      }
+      const endUtc = Date.UTC(
+        expectedEndDate.getUTCFullYear(),
+        expectedEndDate.getUTCMonth(),
+        expectedEndDate.getUTCDate()
+      );
+      const remainingDays = Math.round((endUtc - todayUtc) / msPerDay);
+      const startUtc = startDate
+        ? Date.UTC(startDate.getUTCFullYear(), startDate.getUTCMonth(), startDate.getUTCDate())
+        : null;
+      const totalDays =
+        startUtc !== null ? Math.max(1, Math.round((endUtc - startUtc) / msPerDay)) : null;
+      const elapsedDays =
+        totalDays !== null ? Math.max(0, Math.min(totalDays, totalDays - remainingDays)) : null;
+      const timeElapsedPercent =
+        totalDays !== null
+          ? Math.max(0, Math.min(100, Math.round(((totalDays - remainingDays) / totalDays) * 100)))
+          : 0;
+
+      let deliveryState: 'COMPLETED' | 'OVERDUE' | 'DUE_SOON' | 'ON_TRACK' = 'ON_TRACK';
+      if (status === 'COMPLETED') deliveryState = 'COMPLETED';
+      else if (remainingDays < 0) deliveryState = 'OVERDUE';
+      else if (remainingDays <= 7) deliveryState = 'DUE_SOON';
+
+      return { totalDays, elapsedDays, remainingDays, timeElapsedPercent, deliveryState };
+    };
+
+    const allMilestones = projects.flatMap((p) =>
+      p.milestones.map((m) => ({ ...m, projectId: p.id, projectCode: p.code, projectName: p.name }))
     );
+    const totalMilestones = allMilestones.length;
+    const completedMilestones = allMilestones.filter((m) => m.status === 'COMPLETED').length;
+    const inProgressMilestones = allMilestones.filter((m) => m.status === 'IN_PROGRESS').length;
+    const todoMilestones = allMilestones.filter((m) => m.status === 'TODO').length;
+    const pendingMilestones = totalMilestones - completedMilestones;
+    const milestoneCompletionPercent =
+      totalMilestones > 0 ? Math.round((completedMilestones / totalMilestones) * 1000) / 10 : 0;
+    const milestonePendingPercent =
+      totalMilestones > 0 ? Math.round((100 - milestoneCompletionPercent) * 10) / 10 : 0;
+
     const overallProgressPercent =
       projects.length > 0
         ? Math.round(
             (projects.reduce((sum, p) => sum + Number(p.progressPercent || 0), 0) / projects.length) * 100
           ) / 100
         : 0;
+
+    const enrichedProjects = projects.map((p) => {
+      const nextMilestone = p.milestones.find((m) => m.status !== 'COMPLETED') || null;
+      const projTasks = clientTasks.filter((t) => t.projectId === p.id);
+      const msTotal = p.milestones.length;
+      const msCompleted = p.milestones.filter((m) => m.status === 'COMPLETED').length;
+      const msInProgress = p.milestones.filter((m) => m.status === 'IN_PROGRESS').length;
+      const msTodo = p.milestones.filter((m) => m.status === 'TODO').length;
+      const msPending = msTotal - msCompleted;
+      const milestoneProgressPercent =
+        msTotal > 0 ? Math.round((msCompleted / msTotal) * 1000) / 10 : 0;
+      const timeline = computeTimeline(p.startDate, p.expectedEndDate, p.status);
+
+      return {
+        id: p.id,
+        code: p.code,
+        name: p.name,
+        description: p.description,
+        status: p.status,
+        progressPercent: Number(p.progressPercent),
+        milestoneProgressPercent,
+        startDate: p.startDate,
+        expectedEndDate: p.expectedEndDate,
+        ...timeline,
+        milestonesCount: msTotal,
+        completedMilestonesCount: msCompleted,
+        inProgressMilestonesCount: msInProgress,
+        todoMilestonesCount: msTodo,
+        pendingMilestonesCount: msPending,
+        tasksCount: projTasks.length,
+        pendingTasksCount: projTasks.filter((t) => !['COMPLETED', 'CANCELLED'].includes(t.status)).length,
+        completedTasksCount: projTasks.filter((t) => t.status === 'COMPLETED').length,
+        milestones: p.milestones.map((m) => ({
+          id: m.id,
+          title: m.title,
+          description: m.description,
+          status: m.status,
+          dueDate: m.dueDate,
+          sortOrder: m.sortOrder,
+          completedAt: m.completedAt
+        })),
+        nextMilestone: nextMilestone
+          ? {
+              id: nextMilestone.id,
+              title: nextMilestone.title,
+              dueDate: nextMilestone.dueDate,
+              status: nextMilestone.status
+            }
+          : null
+      };
+    });
+
+    const upcomingMilestones = allMilestones
+      .filter((m) => m.status !== 'COMPLETED')
+      .map((m) => {
+        const dueUtc = m.dueDate
+          ? Date.UTC(m.dueDate.getUTCFullYear(), m.dueDate.getUTCMonth(), m.dueDate.getUTCDate())
+          : null;
+        return {
+          id: m.id,
+          projectId: m.projectId,
+          projectCode: m.projectCode,
+          projectName: m.projectName,
+          title: m.title,
+          status: m.status,
+          dueDate: m.dueDate,
+          daysRemaining: dueUtc !== null ? Math.round((dueUtc - todayUtc) / msPerDay) : null
+        };
+      })
+      .sort((a, b) => {
+        if (a.dueDate && b.dueDate) return new Date(a.dueDate).getTime() - new Date(b.dueDate).getTime();
+        if (a.dueDate) return -1;
+        if (b.dueDate) return 1;
+        return 0;
+      })
+      .slice(0, 6);
+
+    const actionRequiredTasks = clientTasks
+      .filter((t) => t.source === 'INTERNAL' && !['COMPLETED', 'CANCELLED'].includes(t.status))
+      .slice(0, 8);
+
+    const activeDeliveryProjects = enrichedProjects
+      .filter((p) => p.status !== 'COMPLETED' && p.remainingDays !== null)
+      .sort((a, b) => (a.remainingDays ?? 99999) - (b.remainingDays ?? 99999));
+    const nearestDelivery = activeDeliveryProjects[0] || null;
 
     return {
       client,
@@ -1254,46 +1399,30 @@ export class ProjectService {
         overallProgressPercent,
         totalMilestones,
         completedMilestones,
+        inProgressMilestones,
+        todoMilestones,
+        pendingMilestones,
+        milestoneCompletionPercent,
+        milestonePendingPercent,
         totalTasksCount: clientTasks.length,
         openTasksCount: clientTasks.filter((t) => !['COMPLETED', 'CANCELLED'].includes(t.status)).length,
-        completedTasksCount: clientTasks.filter((t) => t.status === 'COMPLETED').length
+        completedTasksCount: clientTasks.filter((t) => t.status === 'COMPLETED').length,
+        actionRequiredCount: actionRequiredTasks.length,
+        nearestDelivery: nearestDelivery
+          ? {
+              projectId: nearestDelivery.id,
+              projectCode: nearestDelivery.code,
+              projectName: nearestDelivery.name,
+              expectedEndDate: nearestDelivery.expectedEndDate,
+              totalDays: nearestDelivery.totalDays,
+              remainingDays: nearestDelivery.remainingDays,
+              deliveryState: nearestDelivery.deliveryState
+            }
+          : null
       },
-      projects: projects.map((p) => {
-        const nextMilestone = p.milestones.find((m) => m.status !== 'COMPLETED') || null;
-        const projTasks = clientTasks.filter((t) => t.projectId === p.id);
-        return {
-          id: p.id,
-          code: p.code,
-          name: p.name,
-          description: p.description,
-          status: p.status,
-          progressPercent: Number(p.progressPercent),
-          startDate: p.startDate,
-          expectedEndDate: p.expectedEndDate,
-          milestonesCount: p.milestones.length,
-          completedMilestonesCount: p.milestones.filter((m) => m.status === 'COMPLETED').length,
-          tasksCount: projTasks.length,
-          pendingTasksCount: projTasks.filter((t) => !['COMPLETED', 'CANCELLED'].includes(t.status)).length,
-          completedTasksCount: projTasks.filter((t) => t.status === 'COMPLETED').length,
-          milestones: p.milestones.map((m) => ({
-            id: m.id,
-            title: m.title,
-            description: m.description,
-            status: m.status,
-            dueDate: m.dueDate,
-            sortOrder: m.sortOrder,
-            completedAt: m.completedAt
-          })),
-          nextMilestone: nextMilestone
-            ? {
-                id: nextMilestone.id,
-                title: nextMilestone.title,
-                dueDate: nextMilestone.dueDate,
-                status: nextMilestone.status
-              }
-            : null
-        };
-      }),
+      projects: enrichedProjects,
+      upcomingMilestones,
+      actionRequiredTasks,
       recentUpdates: recentUpdates.map((u) => ({
         id: u.id,
         projectId: u.projectId,
