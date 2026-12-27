@@ -13,6 +13,7 @@ import {
   uploadPreparedFiles
 } from '../../utils/attachment';
 import { StorageService } from '../../services/storage.service';
+import { GoogleDriveService } from '../../services/googleDrive.service';
 import { AuthService } from '../auth/auth.service';
 
 export const PROJECT_STATUSES = ['PLANNING', 'IN_PROGRESS', 'ON_HOLD', 'COMPLETED', 'CANCELLED'] as const;
@@ -139,6 +140,8 @@ export class ProjectService {
       phone?: string;
       address?: string;
       notes?: string;
+      driveLink?: string;
+      clientDriveLink?: string;
       password?: string;
       autoGeneratePassword?: boolean;
       mustChangePassword?: boolean;
@@ -167,6 +170,7 @@ export class ProjectService {
         clientCompanyName: body.companyName,
         clientAddress: body.address,
         clientNotes: body.notes,
+        clientDriveLink: body.driveLink ?? body.clientDriveLink,
         project: body.project
       },
       actorRoles,
@@ -261,6 +265,7 @@ export class ProjectService {
         email: c.email,
         phone: c.phone,
         address: c.address,
+        driveLink: c.driveLink,
         isActive: c.isActive,
         mustChangePassword: Boolean(c.user?.mustChangePassword),
         lastLoginAt: c.user?.lastLoginAt || null,
@@ -326,6 +331,8 @@ export class ProjectService {
       phone?: string | null;
       address?: string | null;
       notes?: string | null;
+      driveLink?: string | null;
+      clientDriveLink?: string | null;
     }
   ) {
     const client = await prisma.client.findFirst({
@@ -347,7 +354,13 @@ export class ProjectService {
         phone: body.phone ?? undefined,
         clientCompanyName: body.companyName,
         clientAddress: body.address ?? undefined,
-        clientNotes: body.notes ?? undefined
+        clientNotes: body.notes ?? undefined,
+        clientDriveLink:
+          body.driveLink !== undefined
+            ? body.driveLink
+            : body.clientDriveLink !== undefined
+              ? body.clientDriveLink
+              : undefined
       },
       ['SUPER_ADMIN']
     );
@@ -1189,7 +1202,8 @@ export class ProjectService {
         contactName: true,
         email: true,
         phone: true,
-        address: true
+        address: true,
+        driveLink: true
       }
     });
     if (!client) throw buildError('Client profile not found', 404);
@@ -1435,6 +1449,27 @@ export class ProjectService {
         createdAt: u.createdAt
       })),
       recentTasks: clientTasks.slice(0, 10)
+    };
+  }
+
+  static async getClientDocumentLocker(
+    companyId: string,
+    clientId: string,
+    folderId?: string
+  ) {
+    const client = await prisma.client.findFirst({
+      where: { id: clientId, companyId, deletedAt: null },
+      select: { id: true, companyName: true, driveLink: true }
+    });
+    if (!client) throw buildError('Client profile not found', 404);
+
+    const locker = await GoogleDriveService.getDocumentLockerData(client.driveLink, folderId);
+    return {
+      client: {
+        id: client.id,
+        companyName: client.companyName
+      },
+      ...locker
     };
   }
 }

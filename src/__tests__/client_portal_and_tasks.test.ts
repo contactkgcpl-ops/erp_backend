@@ -663,6 +663,45 @@ describe('User Type (STAFF vs CLIENT), Client Portal, Project Tracking & Tasks R
     expect(meAfterLogoutB.status).toBe(200);
   });
 
+  it('links Google Drive folder per Client and exposes Document Locker safely', async () => {
+    // Reject non-Google Drive URL
+    const badDriveRes = await request(app)
+      .put(`/api/v1/clients/${clientAId}`)
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ driveLink: 'https://evil.example.com/drive' });
+    expect(badDriveRes.status).toBe(400);
+
+    // Valid Google Drive folder link saved via Admin API
+    const goodUrl = 'https://drive.google.com/drive/folders/1AbCdEfGhIjKlMnOpQrStUvWxYz?usp=sharing';
+    const saveRes = await request(app)
+      .put(`/api/v1/auth/users/${clientAUserId}`)
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ userType: 'CLIENT', clientDriveLink: goodUrl });
+    expect(saveRes.status).toBe(200);
+    expect(saveRes.body.data.clientProfile.driveLink).toContain('1AbCdEfGhIjKlMnOpQrStUvWxYz');
+
+    // Client fetches their Document Locker
+    const lockerRes = await request(app)
+      .get('/api/v1/client/document-locker')
+      .set('Authorization', `Bearer ${clientAToken}`);
+    expect(lockerRes.status).toBe(200);
+    expect(lockerRes.body.data.configured).toBe(true);
+    expect(lockerRes.body.data.kind).toBe('FOLDER');
+    expect(lockerRes.body.data.rootFolderId).toBe('1AbCdEfGhIjKlMnOpQrStUvWxYz');
+    expect(lockerRes.body.data.embedListUrl).toBe(
+      'https://drive.google.com/embeddedfolderview?id=1AbCdEfGhIjKlMnOpQrStUvWxYz#list'
+    );
+    expect(lockerRes.body.data.embedGridUrl).toBe(
+      'https://drive.google.com/embeddedfolderview?id=1AbCdEfGhIjKlMnOpQrStUvWxYz#grid'
+    );
+
+    // Staff cannot call Client-only Document Locker endpoint
+    const staffBlocked = await request(app)
+      .get('/api/v1/client/document-locker')
+      .set('Authorization', `Bearer ${staffToken}`);
+    expect(staffBlocked.status).toBe(403);
+  });
+
   it('syncs Client deactivation & revokes client session immediately', async () => {
     const toggleRes = await request(app)
       .patch(`/api/v1/auth/users/${clientAUserId}/status`)

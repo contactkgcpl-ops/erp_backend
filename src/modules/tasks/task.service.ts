@@ -336,6 +336,51 @@ export class TaskService {
     };
   }
 
+  private static async resolveValidatedAssignee(
+    actor: AuthenticatedUser,
+    candidateId: string,
+    visibleUserIds: string[] | null
+  ): Promise<{ userId: string; clientProfileId: string | null; isClientAssignee: boolean }> {
+    const assignee = await prisma.user.findFirst({
+      where: { id: candidateId, companyId: actor.companyId, isActive: true },
+      include: {
+        clientProfile: { select: { id: true, isActive: true, deletedAt: true } }
+      }
+    });
+
+    if (!assignee) {
+      throw buildError('Assigned user not found or inactive in this company.', 404, 'assignedToId');
+    }
+
+    if (assignee.userType === 'CLIENT') {
+      if (!actor.roles.includes('SUPER_ADMIN')) {
+        throw buildError(
+          'Forbidden: Only Super Admin can assign tasks directly to a client account.',
+          403,
+          'assignedToId'
+        );
+      }
+      if (!assignee.clientProfile || !assignee.clientProfile.isActive || assignee.clientProfile.deletedAt) {
+        throw buildError('Assigned client portal account is inactive or unavailable.', 400, 'assignedToId');
+      }
+      return {
+        userId: assignee.id,
+        clientProfileId: assignee.clientProfile.id,
+        isClientAssignee: true
+      };
+    }
+
+    if (visibleUserIds !== null && !visibleUserIds.includes(candidateId)) {
+      throw buildError(
+        'Forbidden: You can only assign tasks to yourself or your sub-users.',
+        403,
+        'assignedToId'
+      );
+    }
+
+    return { userId: assignee.id, clientProfileId: null, isClientAssignee: false };
+  }
+
   private static async resolveValidatedMilestone(
     actor: AuthenticatedUser,
     milestoneIdInput: string | null | undefined,
@@ -848,17 +893,15 @@ export class TaskService {
       targetUserId = data.assignedToId.trim();
     }
 
+    let assigneeClientProfileId: string | null = null;
     if (targetUserId !== null) {
-      if (visibleUserIds !== null && !visibleUserIds.includes(targetUserId)) {
-        throw buildError('Forbidden: You can only assign tasks to yourself or your sub-users.', 403, 'assignedToId');
-      }
-      const assignee = await prisma.user.findFirst({
-        where: { id: targetUserId, companyId: actor.companyId, isActive: true, userType: 'STAFF' },
-        select: { id: true }
-      });
-      if (!assignee) {
-        throw buildError('Assigned user not found or inactive in this company.', 404, 'assignedToId');
-      }
+      const resolvedAssignee = await this.resolveValidatedAssignee(
+        actor,
+        targetUserId,
+        visibleUserIds
+      );
+      targetUserId = resolvedAssignee.userId;
+      assigneeClientProfileId = resolvedAssignee.clientProfileId;
     }
 
     let resolvedProjectId: string | null = null;
@@ -885,6 +928,17 @@ export class TaskService {
       }
     }
 
+    if (assigneeClientProfileId) {
+      if (resolvedClientId && resolvedClientId !== assigneeClientProfileId) {
+        throw buildError(
+          'Selected project or client does not match the assigned client user.',
+          400,
+          'assignedToId'
+        );
+      }
+      resolvedClientId = assigneeClientProfileId;
+    }
+
     if (data.milestoneId?.trim()) {
       const milestone = await this.resolveValidatedMilestone(
         actor,
@@ -892,6 +946,13 @@ export class TaskService {
         resolvedProjectId
       );
       if (milestone) {
+        if (assigneeClientProfileId && milestone.project.clientId !== assigneeClientProfileId) {
+          throw buildError(
+            'Selected milestone does not belong to the assigned client user.',
+            400,
+            'milestoneId'
+          );
+        }
         resolvedMilestoneId = milestone.id;
         resolvedProjectId = milestone.projectId;
         resolvedClientId = milestone.project.clientId;
@@ -899,7 +960,7 @@ export class TaskService {
     }
 
     const isClientVisible = Boolean(
-      parseBooleanField(data.isClientVisible, false) && resolvedClientId
+      assigneeClientProfileId || (parseBooleanField(data.isClientVisible, false) && resolvedClientId)
     );
 
     const taskNumber = await generateDocumentNumber(actor.companyId, 'TASK', 'TSK');
@@ -1152,6 +1213,7 @@ export class TaskService {
     ]);
 
     let nextAssigneeId: string | null = existing.assignedToId;
+    let nextAssigneeClientProfileId: string | null = null;
     if (data.assignedToId !== undefined) {
       if (data.assignedToId === null || (typeof data.assignedToId === 'string' && data.assignedToId.trim() === '')) {
         const canUnassign =
@@ -1164,17 +1226,13 @@ export class TaskService {
         nextAssigneeId = null;
       } else {
         const candidateId = data.assignedToId.trim();
-        if (visibleUserIds !== null && !visibleUserIds.includes(candidateId)) {
-          throw buildError('Forbidden: You can only reassign tasks to yourself or your sub-users.', 403, 'assignedToId');
-        }
-        const assignee = await prisma.user.findFirst({
-          where: { id: candidateId, companyId: actor.companyId, isActive: true, userType: 'STAFF' },
-          select: { id: true }
-        });
-        if (!assignee) {
-          throw buildError('Assigned user not found or inactive in this company.', 404, 'assignedToId');
-        }
-        nextAssigneeId = candidateId;
+        const resolvedAssignee = await this.resolveValidatedAssignee(
+          actor,
+          candidateId,
+          visibleUserIds
+        );
+        nextAssigneeId = resolvedAssignee.userId;
+        nextAssigneeClientProfileId = resolvedAssignee.clientProfileId;
       }
     }
 
@@ -1233,8 +1291,19 @@ export class TaskService {
       }
     }
 
+    if (nextAssigneeClientProfileId) {
+      if (nextClientId && nextClientId !== nextAssigneeClientProfileId) {
+        throw buildError(
+          'Selected project or client does not match the assigned client user.',
+          400,
+          'assignedToId'
+        );
+      }
+      nextClientId = nextAssigneeClientProfileId;
+    }
+
     const nextIsClientVisible =
-      existing.source === 'CLIENT'
+      existing.source === 'CLIENT' || Boolean(nextAssigneeClientProfileId)
         ? true
         : data.isClientVisible !== undefined
           ? Boolean(parseBooleanField(data.isClientVisible, existing.isClientVisible) && nextClientId)

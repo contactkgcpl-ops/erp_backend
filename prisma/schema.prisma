@@ -1705,6 +1705,7 @@ model Client {
   phone       String?
   address     String?
   notes       String?
+  driveLink   String?
   isActive    Boolean   @default(true)
   createdById String
   createdAt   DateTime  @default(now())

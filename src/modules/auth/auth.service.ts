@@ -6,6 +6,7 @@ import { env } from '../../config/env';
 import { AuthenticatedUser } from '../../middleware/auth.middleware';
 import { SessionService } from '../sessions/session.service';
 import { generateDocumentNumber } from '../../services/documentSequence.service';
+import { normalizeGoogleDriveLink } from '../../services/googleDrive.service';
 import {
   buildUserHierarchyTree,
   getDescendantUserIds,
@@ -761,6 +762,7 @@ export class AuthService {
               contactName: u.clientProfile.contactName,
               address: u.clientProfile.address,
               notes: u.clientProfile.notes,
+              driveLink: u.clientProfile.driveLink,
               isActive: u.clientProfile.isActive,
               projectsCount: u.clientProfile._count.projects
             }
@@ -787,6 +789,7 @@ export class AuthService {
     clientCompanyName?: string;
     clientAddress?: string;
     clientNotes?: string;
+    clientDriveLink?: string;
     project?: {
       name: string;
       code?: string;
@@ -833,6 +836,8 @@ export class AuthService {
         throw createHttpError('A client with this email already exists in this company.', 409, 'email');
       }
 
+      const normalizedDriveLink = normalizeGoogleDriveLink(data.clientDriveLink);
+
       const rawPassword = data.autoGeneratePassword || !data.password?.trim()
         ? (data.autoGeneratePassword ? this.generateTemporaryPassword() : '')
         : data.password.trim();
@@ -874,6 +879,7 @@ export class AuthService {
             phone: data.phone?.trim() || null,
             address: data.clientAddress?.trim() || null,
             notes: data.clientNotes?.trim() || null,
+            driveLink: normalizedDriveLink,
             isActive: true,
             createdById: actorId || newUser.id
           }
@@ -996,6 +1002,7 @@ export class AuthService {
     clientCompanyName?: string;
     clientAddress?: string;
     clientNotes?: string;
+    clientDriveLink?: string | null;
   }, actorRoles: string[] = [], actorId?: string) {
     const user = await prisma.user.findFirst({
       where: { id: userId, companyId },
@@ -1041,6 +1048,11 @@ export class AuthService {
         throw createHttpError('Client Company / Brand Name is required.', 400, 'clientCompanyName');
       }
 
+      const normalizedDriveLink =
+        data.clientDriveLink !== undefined
+          ? normalizeGoogleDriveLink(data.clientDriveLink)
+          : undefined;
+
       const result = await prisma.$transaction(async (tx) => {
         const clientRole = await this.ensureClientSystemRole(companyId, tx);
 
@@ -1076,6 +1088,7 @@ export class AuthService {
               phone: updatedUser.phone,
               address: data.clientAddress !== undefined ? (data.clientAddress?.trim() || null) : user.clientProfile.address,
               notes: data.clientNotes !== undefined ? (data.clientNotes?.trim() || null) : user.clientProfile.notes,
+              driveLink: normalizedDriveLink !== undefined ? normalizedDriveLink : user.clientProfile.driveLink,
               isActive: updatedUser.isActive,
               deletedAt: null
             }
@@ -1091,6 +1104,7 @@ export class AuthService {
               phone: updatedUser.phone,
               address: data.clientAddress?.trim() || null,
               notes: data.clientNotes?.trim() || null,
+              driveLink: normalizedDriveLink ?? null,
               isActive: updatedUser.isActive,
               createdById: actorId || userId
             }

@@ -93,6 +93,20 @@ export class ProjectController {
     }
   }
 
+  static async getClientDocumentLockerPreview(req: AuthRequest, res: Response, next: NextFunction) {
+    try {
+      const folderId = typeof req.query.folderId === 'string' ? req.query.folderId : undefined;
+      const data = await ProjectService.getClientDocumentLocker(
+        req.user!.companyId,
+        req.params.id,
+        folderId
+      );
+      return res.json({ success: true, data });
+    } catch (err) {
+      next(err);
+    }
+  }
+
   // ==============================================================
   // PROJECTS, MILESTONES & UPDATES ENDPOINTS
   // ==============================================================
@@ -288,6 +302,20 @@ export class ProjectController {
   static async getMyProjectById(req: AuthRequest, res: Response, next: NextFunction) {
     try {
       const data = await ProjectService.getProjectById(req.user!, req.params.id);
+      return res.json({ success: true, data });
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  static async getMyDocumentLocker(req: AuthRequest, res: Response, next: NextFunction) {
+    try {
+      const folderId = typeof req.query.folderId === 'string' ? req.query.folderId : undefined;
+      const data = await ProjectService.getClientDocumentLocker(
+        req.user!.companyId,
+        req.user!.clientId!,
+        folderId
+      );
       return res.json({ success: true, data });
     } catch (err) {
       next(err);

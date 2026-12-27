@@ -11,5 +11,6 @@ router.use(requireClientUser);
 router.get('/dashboard', ProjectController.getMyDashboard);
 router.get('/projects', ProjectController.getMyProjects);
 router.get('/projects/:id', ProjectController.getMyProjectById);
+router.get('/document-locker', ProjectController.getMyDocumentLocker);
 
 export default router;
