@@ -1,4 +1,6 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import fs from 'fs';
+import path from 'path';
 import request from 'supertest';
 import jwt from 'jsonwebtoken';
 import bcrypt from 'bcryptjs';
@@ -40,10 +42,26 @@ async function cleanupTestCompanies() {
     await prisma.user.deleteMany({ where: { companyId: c.id } }).catch(() => {});
     await prisma.role.deleteMany({ where: { companyId: c.id } }).catch(() => {});
     await prisma.company.delete({ where: { id: c.id } }).catch(() => {});
+    await fs.promises
+      .rm(path.resolve(process.cwd(), 'uploads', 'project-updates', c.id), {
+        recursive: true,
+        force: true
+      })
+      .catch(() => {});
+    await fs.promises
+      .rm(path.resolve(process.cwd(), 'uploads', 'tasks', c.id), {
+        recursive: true,
+        force: true
+      })
+      .catch(() => {});
   }
 }
 
 describe('User Type (STAFF vs CLIENT), Client Portal, Project Tracking & Tasks Reuse', () => {
+  afterAll(async () => {
+    await cleanupTestCompanies();
+  });
+
   beforeAll(async () => {
     await cleanupTestCompanies();
 

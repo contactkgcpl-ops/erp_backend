@@ -12,8 +12,18 @@ export const app = express();
 
 // Trust reverse proxy headers (required on Render / Vercel / Cloudflare for rate-limit & IP logging)
 app.set('trust proxy', 1);
+// Disable weak ETags so dynamic JSON responses (dashboards/tasks/projects) are never cached as stale 304
+app.set('etag', false);
 
 const allowedOrigins = env.CORS_ORIGIN.split(',').map((o) => o.trim()).filter(Boolean);
+
+// Prevent browser/proxy caching of dynamic API responses
+app.use('/api', (_req, res, next) => {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+  res.setHeader('Pragma', 'no-cache');
+  res.setHeader('Expires', '0');
+  next();
+});
 
 // Security Middlewares
 app.use(helmet());
